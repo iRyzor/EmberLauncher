@@ -3,7 +3,7 @@ use crate::{
     auth::{self, Session},
     fs,
     install::Installation,
-    require, runtime, Error, Result, GAME, SDK,
+    require, runtime, sdk_supported, Error, Result, GAME,
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -158,7 +158,7 @@ impl Launcher {
     ) -> Result<Self> {
         let sdk = i.game().join("bin/BaseSDK.dll");
         require(
-            fs::hash_path(&sdk, false)? == SDK,
+            sdk_supported(&fs::hash_path(&sdk, false)?),
             "El SDK instalado necesita validar un nuevo perfil.",
         )?;
         i.executable()?;
@@ -197,7 +197,7 @@ impl Launcher {
         }
         let lock = fs::Lock::game(&i.game())?;
         require(
-            fs::hash_path(&sdk, false)? == SDK,
+            sdk_supported(&fs::hash_path(&sdk, false)?),
             "El SDK cambió antes del arranque.",
         )?;
         let state = Arc::new(Mutex::new(
