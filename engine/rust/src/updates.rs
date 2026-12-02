@@ -1,5 +1,6 @@
 use crate::{
-    fs, install::Installation, manifest, processes, require, transaction, Error, Result, GAME, SDK,
+    fs, install::Installation, manifest, processes, require, sdk_supported, transaction, Error,
+    Result, GAME,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
@@ -87,7 +88,7 @@ pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
                 false,
                 false,
             )?;
-            require(fs::hash(&mut sdk,false)?==SDK,"Esta actualización cambia el SDK de STOVE. Hace falta validar su compatibilidad antes de aplicarla.")?;
+            require(sdk_supported(&fs::hash(&mut sdk,false)?),"Esta actualización cambia el SDK de STOVE. Hace falta validar su compatibilidad antes de aplicarla.")?;
         }
     }
     if receipt["fresh_install"] == true {

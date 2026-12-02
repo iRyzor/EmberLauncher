@@ -1307,14 +1307,15 @@ function App() {
                   disabled={operation || running || !state.runtime_prefix}
                   onClick={() => void call("prepare_dependencies")}
                 >
-                  {state.job?.kind === "dependencies" && state.job.running ? (
+                  {state.job?.kind === "prepare_dependencies" &&
+                  state.job.running ? (
                     <LoaderCircle className="spin" size={16} />
                   ) : (
                     <ShieldCheck size={16} />
                   )}{" "}
                   {t("Preparar dependencias")}{" "}
                 </button>
-                {state.job?.kind === "dependencies" && (
+                {state.job?.kind === "prepare_dependencies" && (
                   <p role="status">
                     {state.job.running
                       ? localizeMessage(state.job.detail) ||

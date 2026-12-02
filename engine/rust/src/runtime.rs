@@ -313,7 +313,15 @@ pub(crate) fn files_in(folders: &[PathBuf]) -> bool {
     })
 }
 pub fn require_runtime(i: &Installation, runner: &str, helper: &Path) -> Result<()> {
-    require(probe(i,runner,helper).is_some(),"No se detecta WebView2 para el juego. Abre Ajustes → Preparar dependencias y vuelve a intentarlo.")
+    let ready = if i.game().join("bin/WebView2Loader.dll").is_file() {
+        probe(i, runner, helper).is_some()
+    } else {
+        files(i)
+    };
+    require(
+        ready,
+        "No se detecta WebView2 para el juego. Abre Ajustes → Preparar dependencias y vuelve a intentarlo.",
+    )
 }
 fn allowed(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
