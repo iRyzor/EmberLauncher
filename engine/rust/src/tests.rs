@@ -1144,7 +1144,9 @@ fn a_second_game_gets_its_own_paths_hosts_and_identity() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(temp.path().join("prefix/system.reg"), b"x").unwrap();
     let i = install::Installation::discover_for(game, &root).unwrap();
-    assert_eq!(i.game_dir(), root.join("Games/SyntheticGame"));
+    // Discovery canonicalizes the root (short and long names differ on Windows).
+    assert_eq!(i.game_dir(), i.root.join("Games").join("SyntheticGame"));
+    assert!(i.game_dir().ends_with("Games/SyntheticGame"));
     assert!(!i
         .game_dir()
         .starts_with(czn().install.as_ref().unwrap().folder.as_str()));
