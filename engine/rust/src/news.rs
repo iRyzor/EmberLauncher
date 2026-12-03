@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 const LIMIT: u64 = 2 * 1024 * 1024;
+const ARTICLE_LIMIT: usize = 512 * 1024;
 const TTL: Duration = Duration::from_secs(900);
 pub const GAME_KEY: &str = "chaos-zero-nightmare";
 const CHANNEL: u64 = 11034;
@@ -23,6 +24,7 @@ struct Entry {
     loading: bool,
     error: Option<Value>,
     attempted: Option<Instant>,
+    partial: bool,
 }
 #[derive(Default)]
 struct Store {
@@ -97,25 +99,48 @@ fn item(v: &Value) -> Result<Value> {
         json!({"id":id,"title":bounded(v,"title",300),"summary":bounded(v,"summary",600),"category":BOARDS.iter().find(|(id,_)|v["board_seq"].as_u64()==Some(*id)).unwrap().1,"published_at":number(&v["create_datetime"]).filter(|v|*v<=253_402_300_799_999).unwrap_or(0),"updated_at":number(&v["update_datetime"]).unwrap_or(0),"image":image_url(v["media_thumbnail_url"].as_str().unwrap_or("")),"url":source(id)}),
     )
 }
-fn feed() -> Result<Value> {
+fn feed(previous: Option<Value>) -> Result<Value> {
     let workers:Vec<_>=BOARDS.iter().map(|&(id,_)|std::thread::spawn(move||public_get(&format!("/cwms/v3.0/article_group/BOARD/{id}/article/list?content_yn=Y&summary_yn=Y&sort_type_code=LATEST&translation_yn=N&page=1&size=6")))).collect();
+    let results = BOARDS
+        .iter()
+        .zip(workers)
+        .map(|(&(_, category), worker)| {
+            let items = worker
+                .join()
+                .ok()
+                .and_then(|r| r.ok())
+                .and_then(|v| v["list"].as_array().cloned())
+                .map(|list| list.iter().filter_map(|v| item(v).ok()).collect());
+            (category, items)
+        })
+        .collect();
+    combine(results, previous.as_ref())
+}
+/// Assembles the feed. A failed board (`None`) reuses that category from `previous`.
+fn combine(results: Vec<(&str, Option<Vec<Value>>)>, previous: Option<&Value>) -> Result<Value> {
+    let failures = results.iter().filter(|(_, items)| items.is_none()).count();
+    require(
+        failures < results.len(),
+        "errors.news.loadFailedKeepPlaying",
+    )?;
     let mut items = Vec::new();
-    let mut failures = 0;
-    for worker in workers {
-        match worker.join().ok().and_then(|r| r.ok()) {
-            Some(v) => {
-                if let Some(list) = v["list"].as_array() {
-                    items.extend(list.iter().filter_map(|v| item(v).ok()));
-                } else {
-                    failures += 1;
+    for (category, fetched) in results {
+        match fetched {
+            Some(list) => items.extend(list),
+            None => {
+                if let Some(old) = previous.and_then(|p| p["items"].as_array()) {
+                    items.extend(
+                        old.iter()
+                            .filter(|v| v["category"].as_str() == Some(category))
+                            .cloned(),
+                    );
                 }
             }
-            None => failures += 1,
         }
     }
-    require(failures < BOARDS.len(), "errors.news.loadFailedKeepPlaying")?;
     items.sort_by_key(|v| std::cmp::Reverse(v["published_at"].as_u64().unwrap_or(0)));
-    items.dedup_by_key(|v| v["id"].as_u64());
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|v| seen.insert(v["id"].as_u64()));
     items.truncate(24);
     Ok(
         json!({"game_id":GAME_KEY,"items":items,"partial":failures>0,"fetched_at":crate::now()*1000.0}),
@@ -125,7 +150,10 @@ fn article(id: u64) -> Result<Value> {
     let v = public_get(&format!(
         "/cwms/v3.0/article?article_id={id}&translation_yn=N&request_id=CM"
     ))?;
-    let mut result = item(&v)?;
+    article_from(&v, id)
+}
+fn article_from(v: &Value, id: u64) -> Result<Value> {
+    let mut result = item(v)?;
     require(
         result["id"].as_u64() == Some(id),
         "errors.news.unexpectedArticle",
@@ -134,7 +162,7 @@ fn article(id: u64) -> Result<Value> {
         .as_str()
         .ok_or_else(|| Error::new("errors.news.contentUnavailable"))?;
     require(
-        content.len() <= 128 * 1024,
+        content.len() <= ARTICLE_LIMIT,
         "errors.news.articleTooLargeSeeOriginal",
     )?;
     result["content"] = json!(content);
@@ -167,7 +195,7 @@ fn valid_cache(v: &Value, id: Option<u64>) -> bool {
                 && valid_item(&v["article"])
                 && v["article"]["content"]
                     .as_str()
-                    .is_some_and(|s| s.len() <= 128 * 1024)
+                    .is_some_and(|s| s.len() <= ARTICLE_LIMIT)
         } else {
             v["game_id"] == GAME_KEY
                 && v["items"]
@@ -220,7 +248,7 @@ pub fn request(payload: &Value) -> Value {
     let path = install::cache().join("news").join(format!("{key}.json"));
     let e = state.entries.entry(key.clone()).or_default();
     if e.value.is_none() {
-        if let Ok(bytes) = fs::read(&path, 1024 * 1024) {
+        if let Ok(bytes) = fs::read(&path, 2 * 1024 * 1024) {
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
                 if valid_cache(&v, id) {
                     e.value = Some(v);
@@ -228,12 +256,15 @@ pub fn request(payload: &Value) -> Value {
             }
         }
     }
+    let forced = payload["refresh"] == true;
+    let degraded = e.error.is_some() || e.partial;
     let refresh = !e.loading
         && e.attempted.is_none_or(|t| {
             t.elapsed() >= TTL
-                || ((e.error.is_some() || payload["refresh"] == true)
-                    && t.elapsed() >= Duration::from_secs(10))
+                || (forced && t.elapsed() >= Duration::from_secs(10))
+                || (degraded && t.elapsed() >= Duration::from_secs(30))
         });
+    let previous = if id.is_none() { e.value.clone() } else { None };
     if refresh {
         e.loading = true;
         e.attempted = Some(Instant::now());
@@ -244,7 +275,7 @@ pub fn request(payload: &Value) -> Value {
                 if let Some(id) = id {
                     article(id)
                 } else {
-                    feed()
+                    feed(previous)
                 }
             })
             .unwrap_or_else(|_| Err(Error::new("errors.news.loadFailed")));
@@ -259,8 +290,11 @@ pub fn request(payload: &Value) -> Value {
                 if let Some(e) = state.entries.get_mut(&key) {
                     e.loading = false;
                     match result {
-                        Ok(v) => e.value = Some(v),
-                        Err(_) => e.error = Some(msg("errors.news.refreshFailedKeepPlaying")),
+                        Ok(v) => {
+                            e.partial = v["partial"] == true;
+                            e.value = Some(v);
+                        }
+                        Err(err) => e.error = Some(err.message()),
                     }
                 }
             }
@@ -294,6 +328,85 @@ mod tests {
         v["channel_seq"] = json!(CHANNEL);
         v["user_info"]["channel_grade_code"] = json!("user");
         assert!(item(&v).is_err());
+    }
+    fn raw(id: u64, board: u64, ts: u64) -> Value {
+        json!({"channel_seq":CHANNEL,"board_seq":board,"article_id":id,"title":"T","summary":"S","create_datetime":ts,"user_info":{"channel_grade_code":"official"}})
+    }
+    fn items(ids: &[(u64, u64)], board: u64) -> Vec<Value> {
+        ids.iter()
+            .map(|&(id, ts)| item(&raw(id, board, ts)).unwrap())
+            .collect()
+    }
+    #[test]
+    fn large_articles_pass_and_oversized_are_rejected() {
+        let mut v = raw(5, 142421, 1);
+        v["content"] = json!("x".repeat(200 * 1024));
+        let ok = article_from(&v, 5).unwrap();
+        assert!(valid_cache(&ok, Some(5)));
+        v["content"] = json!("x".repeat(ARTICLE_LIMIT + 1));
+        assert_eq!(
+            article_from(&v, 5).unwrap_err().message()["key"],
+            "errors.news.articleTooLargeSeeOriginal"
+        );
+    }
+    #[test]
+    fn combine_reuses_previous_category_for_failed_board() {
+        let prev = combine(
+            vec![
+                ("updates", Some(items(&[(1, 10), (2, 20)], 142421))),
+                ("incidents", Some(items(&[(3, 30)], 142488))),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(prev["partial"], false);
+        let v = combine(
+            vec![
+                ("updates", None),
+                ("incidents", Some(items(&[(3, 30)], 142488))),
+            ],
+            Some(&prev),
+        )
+        .unwrap();
+        assert_eq!(v["partial"], true);
+        assert_eq!(v["items"].as_array().unwrap().len(), 3);
+        assert!(valid_cache(&v, None));
+        let v = combine(
+            vec![
+                ("updates", None),
+                ("incidents", Some(items(&[(3, 30)], 142488))),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(v["partial"], true);
+        assert_eq!(v["items"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn combine_fails_when_all_boards_fail() {
+        let prev = json!({"items":[]});
+        let err = combine(vec![("updates", None), ("incidents", None)], Some(&prev)).unwrap_err();
+        assert_eq!(err.message()["key"], "errors.news.loadFailedKeepPlaying");
+    }
+    #[test]
+    fn combine_dedups_sorts_and_caps() {
+        let many: Vec<(u64, u64)> = (1..=30).map(|i| (i, i * 10)).collect();
+        let v = combine(
+            vec![
+                ("updates", Some(items(&many, 142421))),
+                ("incidents", Some(items(&[(5, 999)], 142488))),
+            ],
+            None,
+        )
+        .unwrap();
+        let list = v["items"].as_array().unwrap();
+        assert_eq!(list.len(), 24);
+        let ids: std::collections::HashSet<_> = list.iter().map(|v| v["id"].as_u64()).collect();
+        assert_eq!(ids.len(), 24);
+        assert!(list
+            .windows(2)
+            .all(|w| w[0]["published_at"].as_u64() >= w[1]["published_at"].as_u64()));
+        assert!(valid_cache(&v, None));
     }
     #[test]
     fn corrupted_cache_is_rejected() {

@@ -39,6 +39,7 @@ export function NewsPanel({ game }: { game: Game }) {
   const [error, setError] = useState<Message | null>(null);
   const [category, setCategory] = useState("all");
   const [retry, setRetry] = useState(0);
+  const consumedRetry = useRef(0);
   const reader = useRef<HTMLElement>(null);
   const panel = useRef<HTMLElement>(null);
   const [visibleCount, setVisibleCount] = useState(6);
@@ -51,20 +52,18 @@ export function NewsPanel({ game }: { game: Game }) {
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
-    let first = true;
     const load = async () => {
       try {
-        const response = await newsRequest(
-          game.id,
-          selected?.id,
-          first && retry > 0,
-        );
-        first = false;
+        const force = retry > consumedRetry.current;
+        consumedRetry.current = retry;
+        const response = await newsRequest(game.id, selected?.id, force);
         if (!active) return;
         if (selected) setDetail(response);
         else setFeed(response);
         setError(null);
         if (response.loading) timer = setTimeout(load, 1000);
+        else if (response.error || response.news?.partial)
+          timer = setTimeout(load, 60000);
         else timer = setTimeout(load, 15 * 60 * 1000);
       } catch {
         if (active) {
