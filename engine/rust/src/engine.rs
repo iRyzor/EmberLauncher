@@ -643,6 +643,10 @@ impl Engine {
             }
             "new_installation" => {
                 let game = self.optional_game(payload)?;
+                // The experimental warning comes before any environment check.
+                if let Some(game) = game {
+                    game.require_accepted(payload)?;
+                }
                 let root = text(payload, "root");
                 let runner = text(payload, "runner");
                 self.check_root_change(&root, &runner, payload)?;
