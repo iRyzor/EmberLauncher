@@ -1,6 +1,6 @@
 # Contributing
 
-Bug reports, platform testing and focused improvements are welcome. Ember has tested install and launch support only for Chaos Zero Nightmare; Epic Seven is experimental (installable, launch untested on Linux, XIGNCODE3). See "Adding a game" for how further games are added.
+Bug reports, platform testing and focused improvements are welcome. Ember has tested install and launch support only for Chaos Zero Nightmare; Epic Seven is experimental (installs and launches in our tests, but uses XIGNCODE3). See "Adding a game" for how further games are added.
 
 ## Report a problem
 
@@ -44,7 +44,7 @@ Fields (snake_case, unknown fields are rejected):
   - `loader`, `sdk` and every `boot_files` entry are paths relative to the game directory; they may sit at the root or in a subfolder (`bin/`). `WebView2Loader.dll` is looked for in the same directory as `sdk`.
   - `launch_args` (optional): arguments the `stove-loader` strategy passes to the loader, each a relative game-directory path with forward slashes (converted to backslashes for Wine), for example `["bin/ssr-stove-shield.exe"]` or `["EpicSeven.exe"]`. Every launch argument must also be listed in `boot_files`; the catalog test checks it.
   - `anticheat`: `stove-shield` or `xigncode3`.
-- `experimental` (optional, top level of a game, `true`): the game is untested on Linux. The catalog test requires it for every game whose `anticheat` is not `stove-shield`. The UI shows an "Experimental" badge and asks for confirmation (naming the anti-cheat) before starting an install and before the first launch of the session; the engine refuses `launch`, `bootstrap`, `new_installation` and a fresh `prepare` unless the payload has `"accept_experimental": true` (`errors.games.experimentalNotAccepted`).
+- `experimental` (optional, top level of a game, `true`): the game is not fully supported on Linux (for example, it uses a third-party anti-cheat). The catalog test requires it for every game whose `anticheat` is not `stove-shield`. The UI shows an "Experimental" badge and asks for confirmation (naming the anti-cheat) before starting an install and before the first launch of the session; the engine refuses `launch`, `bootstrap`, `new_installation` and a fresh `prepare` unless the payload has `"accept_experimental": true` (`errors.games.experimentalNotAccepted`).
 
 ### `tools/add_game.py`
 

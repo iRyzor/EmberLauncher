@@ -20,7 +20,7 @@ New source changes are not included in an existing release unless new artifacts 
 
 ## Known limits
 
-- Only Chaos Zero Nightmare has tested install and launch support. Epic Seven is experimental: it is installable, but launch is untested on Linux and it uses the XIGNCODE3 anti-cheat.
+- Only Chaos Zero Nightmare has tested install and launch support. Epic Seven is experimental: it installs and launches in our tests, but it uses the XIGNCODE3 anti-cheat, which could stop working under Wine or flag accounts.
 - Restoring a remembered session has automated tests, but real account restoration in Ember and prolonged sessions need further validation.
 - A Linux Secret Service, macOS Keychain or Windows Credential Manager is needed for remembered credentials. A storage failure leaves the current session in memory and displays a notice.
 - STOVE protocol or game SDK changes may require an Ember update.
