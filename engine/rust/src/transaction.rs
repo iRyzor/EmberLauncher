@@ -36,7 +36,7 @@ impl Transaction {
             Ok(m) => {
                 require(
                     m.is_file() && !m.file_type().is_symlink(),
-                    "El destino de la transacción no es un archivo regular.",
+                    "errors.transaction.targetNotRegularFile",
                 )?;
                 Some(m)
             }
@@ -45,7 +45,7 @@ impl Transaction {
         };
         let index = self.state["operations"]
             .as_array()
-            .ok_or_else(|| Error::new("Diario inválido"))?
+            .ok_or_else(|| Error::new("errors.transaction.invalidJournal"))?
             .len();
         let backup = if info.is_some() {
             Some(index.to_string())
@@ -72,25 +72,28 @@ impl Transaction {
                 state["phase"].as_str(),
                 Some("applying" | "files_verified" | "committed" | "rolled_back")
             ),
-            "Diario de actualización inválido.",
+            "errors.transaction.invalidUpdateJournal",
         )?;
         let operations = state["operations"]
             .as_array()
-            .ok_or_else(|| Error::new("Operaciones de diario inválidas"))?;
-        require(operations.len() <= 100000, "Demasiadas operaciones.")?;
+            .ok_or_else(|| Error::new("errors.transaction.invalidJournalOperations"))?;
+        require(
+            operations.len() <= 100000,
+            "errors.transaction.tooManyOperations",
+        )?;
         let mut seen = HashSet::new();
         for (index, op) in operations.iter().enumerate() {
             let path = op["path"]
                 .as_str()
-                .ok_or_else(|| Error::new("Ruta de diario inválida"))?;
+                .ok_or_else(|| Error::new("errors.transaction.invalidJournalPath"))?;
             manifest::safe_relative(path, false)?;
             require(
                 !path.starts_with(".stove-") && seen.insert(path),
-                "Ruta de diario inválida.",
+                "errors.transaction.invalidJournalPath",
             )?;
             let directory = op["directory"]
                 .as_bool()
-                .ok_or_else(|| Error::new("Operación de diario inválida"))?;
+                .ok_or_else(|| Error::new("errors.transaction.invalidJournalOperation"))?;
             let temporary = if directory {
                 Value::Null
             } else {
@@ -98,17 +101,17 @@ impl Transaction {
             };
             require(
                 op["temporary"] == temporary,
-                "Archivo temporal del diario inválido.",
+                "errors.transaction.invalidTempJournalFile",
             )?;
             if !op["backup"].is_null() {
                 require(
                     op["backup"].as_str() == Some(index.to_string().as_str()),
-                    "Índice de backup inválido.",
+                    "errors.transaction.invalidBackupIndex",
                 )?;
                 let path = self.journal.join(index.to_string());
                 require(
                     fs::hash_path(&path, false).ok().as_deref() == op["backup_sha256"].as_str(),
-                    "La integridad del backup no coincide.",
+                    "errors.transaction.backupIntegrityMismatch",
                 )?;
             }
         }
@@ -118,7 +121,7 @@ impl Transaction {
         let state = self.load()?;
         require(
             state["phase"] != "applying",
-            "Recupera la actualización interrumpida primero.",
+            "errors.transaction.recoverInterruptedFirst",
         )?;
         let name = format!(".stove-update-history-{}", uuid::Uuid::new_v4().simple());
         self.root
@@ -130,7 +133,7 @@ impl Transaction {
         self.state = self.load()?;
         require(
             self.state["phase"] == "applying",
-            "La transacción no es recuperable.",
+            "errors.transaction.notRecoverable",
         )?;
         let operations = self.state["operations"].as_array().unwrap().clone();
         for op in operations.iter().rev() {
@@ -187,7 +190,7 @@ impl Transaction {
                 let dir = fs::directory(
                     source
                         .parent()
-                        .ok_or_else(|| Error::new("Fuente inválida"))?,
+                        .ok_or_else(|| Error::new("errors.transaction.invalidSource"))?,
                     false,
                 )?;
                 let mut input = fs::open(
@@ -196,7 +199,7 @@ impl Transaction {
                         .file_name()
                         .unwrap()
                         .to_str()
-                        .ok_or_else(|| Error::new("Fuente inválida"))?,
+                        .ok_or_else(|| Error::new("errors.transaction.invalidSource"))?,
                     false,
                     false,
                 )?;
@@ -226,24 +229,24 @@ impl Transaction {
         manifest::parse(raw, version)?;
         require(
             receipt["manifest_sha256"].as_str() == Some(fs::sha(raw).as_str()),
-            "El manifiesto cambió.",
+            "errors.transaction.manifestChanged",
         )?;
         if let Some(i) = installation {
             processes::idle(i)?;
-            require(i.game() == self.game, "Instalación incorrecta.")?;
+            require(i.game() == self.game, "errors.transaction.badInstall")?;
             require(
                 receipt["published_version"].as_u64() == Some(version)
                     && receipt["distribution_version"]
                         .as_u64()
                         .is_some_and(|v| v <= version),
-                "Transición de versión inválida.",
+                "errors.transaction.invalidVersionTransition",
             )?;
         }
         let plan = manifest::plan(&self.game, raw, version)?;
-        require(plan["blocked"] == false, "Hay destinos bloqueados.")?;
+        require(plan["blocked"] == false, "errors.transaction.lockedTargets")?;
         let staged = receipt["staged"]
             .as_array()
-            .ok_or_else(|| Error::new("Preparación inválida"))?;
+            .ok_or_else(|| Error::new("errors.updates.invalidPreparation"))?;
         let mut sources = HashMap::new();
         let prepared = fs::directory(&self.prepared, false)?;
         for item in plan["entries"].as_array().unwrap().iter().filter(|x| {
@@ -252,15 +255,15 @@ impl Transaction {
             let record = staged
                 .iter()
                 .find(|x| x["path"] == item["path"])
-                .ok_or_else(|| Error::new("Falta un paquete preparado."))?;
+                .ok_or_else(|| Error::new("errors.transaction.missingPreparedPackage"))?;
             let relative = record["staged_file"]
                 .as_str()
-                .ok_or_else(|| Error::new("Ruta preparada inválida"))?;
+                .ok_or_else(|| Error::new("errors.transaction.invalidPreparedPath"))?;
             let mut input = fs::open(&prepared, relative, false, false)?;
             require(
                 input.metadata()?.len() == item["size"].as_u64().unwrap()
                     && Some(fs::hash(&mut input, true)?.as_str()) == item["md5"].as_str(),
-                "El paquete preparado cambió.",
+                "errors.transaction.preparedPackageChanged",
             )?;
             sources.insert(
                 item["path"].as_str().unwrap().to_owned(),
@@ -315,7 +318,7 @@ impl Transaction {
                     }
                     "F" => self.replace(path, Some(sources.get(path).unwrap()))?,
                     "G" => self.replace(path, None)?,
-                    _ => return Err(Error::new("Operación inválida")),
+                    _ => return Err(Error::new("errors.transaction.invalidOperation")),
                 }
                 after(item)?;
             }
@@ -327,7 +330,7 @@ impl Transaction {
                         .unwrap()
                         .iter()
                         .all(|x| x["kind"] != "F" || x["status"] == "matching"),
-                "La verificación posterior falló.",
+                "errors.transaction.postVerificationFailed",
             )?;
             for (relative, source) in metadata {
                 if let Some(i) = installation {
@@ -373,7 +376,7 @@ pub(crate) fn fresh_checked(
     require(
         receipt["distribution_version"] == 0
             && receipt["installation_root"].as_str() == Some(i.game().to_string_lossy().as_ref()),
-        "La preparación no pertenece a este destino nuevo.",
+        "errors.transaction.preparationWrongDestination",
     )?;
     let records = manifest::parse(raw, version)?;
     let files: HashSet<_> = records
@@ -389,14 +392,14 @@ pub(crate) fn fresh_checked(
         ]
         .iter()
         .all(|x| files.contains(*x)),
-        "Faltan archivos de arranque.",
+        "errors.transaction.missingBootFiles",
     )?;
     let sdk = receipt["staged"]
         .as_array()
         .unwrap()
         .iter()
         .find(|x| manifest::folded(x["path"].as_str().unwrap_or("")) == "bin/basesdk.dll")
-        .ok_or_else(|| Error::new("Falta SDK"))?;
+        .ok_or_else(|| Error::new("errors.transaction.missingSdk"))?;
     let dir = fs::directory(prepared, false)?;
     let mut file = fs::open(
         &dir,
@@ -406,7 +409,7 @@ pub(crate) fn fresh_checked(
     )?;
     require(
         fs::hash(&mut file, false)? == sdk_hash,
-        "El SDK publicado requiere validar un nuevo perfil antes de instalarlo.",
+        "errors.transaction.publishedSdkNeedsProfile",
     )?;
     let parent = i.game().parent().unwrap().to_owned();
     let parent_dir = fs::directory(&parent, true)?;
@@ -441,7 +444,7 @@ pub(crate) fn fresh_checked(
                 .unwrap()
                 .iter()
                 .all(|x| x["kind"] != "F" || x["status"] == "matching"),
-        "La instalación nueva no superó la verificación.",
+        "errors.transaction.newInstallFailedVerification",
     )?;
     processes::idle(i)?;
     Installation::fresh(&i.root)?;

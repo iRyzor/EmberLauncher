@@ -32,22 +32,25 @@ pub fn identity(pid: u32) -> Result<u64> {
         let raw = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
         let fields: Vec<_> = raw
             .rsplit_once(')')
-            .ok_or_else(|| Error::new("Identidad inválida"))?
+            .ok_or_else(|| Error::new("errors.processes.invalidIdentity"))?
             .1
             .split_whitespace()
             .collect();
-        require(fields.first() != Some(&"Z"), "El proceso terminó.")?;
+        require(
+            fields.first() != Some(&"Z"),
+            "errors.processes.processEnded",
+        )?;
         fields
             .get(19)
             .and_then(|v| v.parse().ok())
-            .ok_or_else(|| Error::new("Identidad inválida"))
+            .ok_or_else(|| Error::new("errors.processes.invalidIdentity"))
     }
     #[cfg(windows)]
     {
         use windows_sys::Win32::{Foundation::*, System::Threading::*};
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            require(!handle.is_null(), "No se pudo comprobar el proceso.")?;
+            require(!handle.is_null(), "errors.processes.checkFailed")?;
             let mut creation: FILETIME = std::mem::zeroed();
             let mut exit: FILETIME = std::mem::zeroed();
             let mut kernel: FILETIME = std::mem::zeroed();
@@ -58,7 +61,7 @@ pub fn identity(pid: u32) -> Result<u64> {
                 && GetExitCodeProcess(handle, &mut status) != 0
                 && status == 259;
             CloseHandle(handle);
-            require(valid, "El proceso terminó.")?;
+            require(valid, "errors.processes.processEnded")?;
             return Ok((creation.dwHighDateTime as u64) << 32 | creation.dwLowDateTime as u64);
         }
     }
@@ -76,7 +79,7 @@ pub fn identity(pid: u32) -> Result<u64> {
                     size,
                 ) == size
                     && info.pbi_status != 5,
-                "No se pudo comprobar el proceso.",
+                "errors.processes.checkFailed",
             )?;
             return Ok(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec);
         }
@@ -192,7 +195,7 @@ pub fn scan(installation: &Installation) -> Result<BTreeMap<u32, u64>> {
 pub fn idle(installation: &Installation) -> Result<()> {
     require(
         scan(installation)?.is_empty(),
-        "Cierra el juego antes de modificar archivos.",
+        "errors.processes.closeGameBeforeModify",
     )?;
     #[cfg(target_os = "linux")]
     {
@@ -220,11 +223,7 @@ pub fn idle(installation: &Installation) -> Result<()> {
             let command = match std::fs::read(path.join("cmdline")) {
                 Ok(c) => c.to_ascii_lowercase(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    return Err(Error::new(
-                        "No se pudo comprobar si los archivos están en uso.",
-                    ))
-                }
+                Err(_) => return Err(Error::new("errors.processes.inUseCheckFailed")),
             };
             let candidate = [
                 b"chaoszeronightmare".as_slice(),
@@ -238,25 +237,19 @@ pub fn idle(installation: &Installation) -> Result<()> {
                 match std::fs::read(path.join("environ")) {
                     Ok(e) => require(
                         !e.split(|b| *b == 0).any(|v| v == prefix),
-                        "Cierra el juego o el cliente STOVE antes de modificar archivos.",
+                        "errors.processes.closeGameOrStoveClient",
                     )?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => {
-                        return Err(Error::new(
-                            "No se pudo comprobar si los archivos están en uso.",
-                        ))
-                    }
+                    Err(_) => return Err(Error::new("errors.processes.inUseCheckFailed")),
                 }
             }
             match std::fs::read(path.join("maps")) {
                 Ok(m) => require(
                     !m.windows(mapped.len()).any(|s| s == mapped),
-                    "Los archivos del juego están en uso.",
+                    "errors.processes.gameFilesInUse",
                 )?,
                 Err(e) if candidate && e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(Error::new(
-                        "No se pudo comprobar si los archivos están en uso.",
-                    ))
+                    return Err(Error::new("errors.processes.inUseCheckFailed"))
                 }
                 _ => (),
             }
@@ -294,9 +287,7 @@ pub fn idle(installation: &Installation) -> Result<()> {
                             == format!("WINEPREFIX={}", installation.prefix.display())
                     }))
             {
-                return Err(Error::new(
-                    "Cierra el cliente STOVE antes de modificar archivos.",
-                ));
+                return Err(Error::new("errors.processes.closeStoveClient"));
             }
         }
     }
@@ -336,7 +327,7 @@ impl Tracker {
             &json!({"baseline":self.baseline,"owned":self.owned,"current":current,"alive":alive,"seen":self.seen,"empty_since":self.empty,"now":self.origin.elapsed().as_secs_f64()}),
         )?;
         let out = ember_protocol::process::lifecycle(&raw)
-            .ok_or_else(|| Error::new("Estado de procesos inválido"))?;
+            .ok_or_else(|| Error::new("errors.processes.invalidState"))?;
         let value: serde_json::Value = serde_json::from_slice(&out)?;
         self.owned = serde_json::from_value(value["owned"].clone())?;
         self.seen = value["seen"].as_bool().unwrap_or(false);
@@ -381,7 +372,7 @@ pub fn signal(pid: u32, start: u64, force: bool) -> Result<()> {
         };
         unsafe { libc::close(descriptor) };
         if result < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-            return Err(Error::new("No se pudo cerrar el proceso del juego."));
+            return Err(Error::new("errors.processes.closeFailed"));
         }
     }
     #[cfg(target_os = "macos")]

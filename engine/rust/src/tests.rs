@@ -537,7 +537,7 @@ fn rpc_snapshot_never_exposes_session_or_challenge() {
         &shared,
         "settings",
         &json!({"root":f.i.root,"runner":"wine"})
-    )["error"]
+    )["error"]["key"]
         .is_string());
     let shutdown = engine::Engine::dispatch(&shared, "shutdown", &json!({}));
     assert_eq!(shutdown["closed"], true);
@@ -553,7 +553,7 @@ fn rpc_unknown_action_and_no_session_have_no_effect() {
         f.temp.path().join("pipe-bridge.exe"),
     )));
     let state = engine::Engine::dispatch(&shared, "unknown", &json!({}));
-    assert_eq!(state["error"], "Operación no disponible.");
+    assert_eq!(state["error"]["key"], "errors.engine.operationUnavailable");
     assert_eq!(
         engine::Engine::dispatch(&shared, "launch", &json!({}))["connected"],
         false
@@ -571,7 +571,7 @@ fn uninstall_confirmation_rejected_before_trash() {
 fn native_http_never_sends_tokens_to_unapproved_destinations() {
     let value = json!({"method":"POST","url":"https://evil.invalid/qr","headers":{"Authorization":"PRIVATE_TOKEN"},"payload":{}});
     let error = auth::checked(0, &value).unwrap_err();
-    assert!(!error.message.contains("PRIVATE_TOKEN"));
+    assert!(!error.to_string().contains("PRIVATE_TOKEN"));
 }
 #[cfg(target_os = "linux")]
 #[test]
@@ -874,7 +874,10 @@ fn vault_failure_keeps_current_session_and_never_saves_plaintext() {
     remember::TEST_FAIL.store(false, Ordering::Relaxed);
     assert_eq!(state["connected"], true);
     assert_eq!(state["remember_session"], false);
-    assert!(state["account_warning"].is_string());
+    assert_eq!(
+        state["account_warning"]["key"],
+        "warnings.session.vaultSaveFailed"
+    );
     assert!(!install::settings().to_string().contains("PRIVATE"));
     remember::delete().unwrap();
     *install::TEST_LOCATION.lock().unwrap() = None;
@@ -985,4 +988,96 @@ fn extra_environment_parses_and_rejects_prefix_override() {
     assert!(crate::install::parse_env("NOEQUALS").is_err());
     assert!(crate::install::parse_env("1BAD=x").is_err());
     assert!(crate::install::parse_env("WINEPREFIX=/tmp/x").is_err());
+}
+mod stove_codes {
+    use crate::auth::stove_error;
+    use serde_json::{json, Value};
+    fn rejected(code: i64, extra: Value) -> crate::Error {
+        let mut result = json!({"error":"rejected","code":code});
+        if let Some(map) = extra.as_object() {
+            for (key, value) in map {
+                result[key] = value.clone();
+            }
+        }
+        stove_error(&result)
+    }
+    #[test]
+    fn expired_session_codes_require_a_new_login() {
+        for code in [
+            40100, 40101, 40102, 40103, 40104, 515, 516, 557, 558, 401000, 9001, 44010,
+        ] {
+            let error = rejected(code, json!({}));
+            assert!(error.expired, "{code}");
+            assert_eq!(error.key, "errors.session.expired");
+        }
+    }
+    #[test]
+    fn maintenance_window_accepts_both_spellings_and_numeric_strings() {
+        // 1893553445000 ms = 2030-01-02 03:04:05 UTC
+        for window in [
+            json!({"endDt":1893553445000_i64}),
+            json!({"end_dt":1893553445000_i64}),
+            json!({"endDt":"1893553445000"}),
+        ] {
+            let error = rejected(503100, json!({"maintenance":window}));
+            assert_eq!(error.key, "errors.stove.maintenanceUntil");
+            assert_eq!(error.params["end"], "2030-01-02 03:04");
+        }
+        for extra in [json!({}), json!({"maintenance":{"title":"T"}})] {
+            let error = rejected(503100, extra);
+            assert_eq!(error.key, "errors.stove.maintenance");
+            assert!(error.params.is_empty());
+        }
+    }
+    #[test]
+    fn sanctions_show_the_end_when_the_server_supplies_it() {
+        let error = rejected(403201, json!({"sanction":{"end_dt":"2030-05-06 07:08:09"}}));
+        assert_eq!(error.key, "errors.stove.sanctionedUntil");
+        assert_eq!(error.params["end"], "2030-05-06 07:08");
+        let error = rejected(403101, json!({"sanction":{"end_dt":1893553445000_i64}}));
+        assert_eq!(error.params["end"], "2030-01-02 03:04");
+        assert_eq!(rejected(403202, json!({})).key, "errors.stove.sanctioned");
+        assert_eq!(
+            rejected(403201, json!({"sanction":{"end_dt":"not a date"}})).key,
+            "errors.stove.sanctioned"
+        );
+    }
+    #[test]
+    fn known_codes_map_to_catalog_keys_and_unknown_codes_report_the_code() {
+        assert_eq!(
+            rejected(406201, json!({})).key,
+            "errors.stove.regionBlocked"
+        );
+        assert_eq!(
+            rejected(49703, json!({})).key,
+            "errors.stove.captchaRequired"
+        );
+        assert_eq!(rejected(8000, json!({})).key, "errors.stove.tryLater");
+        let error = rejected(123456, json!({}));
+        assert_eq!(error.key, "errors.stove.rejected");
+        assert_eq!(error.params["code"], 123456);
+        let error = stove_error(&json!({"error":"code","code":-10001}));
+        assert_eq!(error.params["code"], -10001);
+    }
+    #[test]
+    fn transport_failures_never_expose_server_text() {
+        let error = stove_error(&json!({"error":"http","http_status":500,"message":"SECRET"}));
+        assert_eq!(error.key, "errors.stove.http");
+        assert_eq!(error.params["status"], 500);
+        assert_eq!(error.http, Some(500));
+        assert_eq!(
+            stove_error(&json!({"error":"network"})).key,
+            "errors.stove.network"
+        );
+        assert_eq!(
+            stove_error(&json!({"error":"tokens"})).key,
+            "errors.stove.tokens"
+        );
+        let error = stove_error(&json!({"error":"envelope","message":"SECRET"}));
+        assert_eq!(error.key, "errors.stove.unexpected");
+        assert_eq!(error.params["kind"], "envelope");
+        assert!(!rejected(49500, json!({"message":"SECRET"}))
+            .to_string()
+            .contains("SECRET"));
+    }
 }

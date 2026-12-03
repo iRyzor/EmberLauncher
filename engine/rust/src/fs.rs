@@ -21,7 +21,7 @@ pub fn physical(path: &Path) -> Result<PathBuf> {
     let mut result = PathBuf::new();
     for part in path.components() {
         match part {
-            Component::ParentDir => return Err(Error::new("La ruta no puede contener '..'.")),
+            Component::ParentDir => return Err(Error::new("errors.fs.pathContainsParent")),
             Component::CurDir => (),
             _ => result.push(part.as_os_str()),
         }
@@ -42,16 +42,13 @@ pub fn physical(path: &Path) -> Result<PathBuf> {
     for p in result.ancestors() {
         match std::fs::symlink_metadata(p) {
             Ok(m) => {
-                require(
-                    !m.file_type().is_symlink(),
-                    "La ruta atraviesa un enlace simbólico.",
-                )?;
+                require(!m.file_type().is_symlink(), "errors.fs.symlinkPath")?;
                 #[cfg(windows)]
                 {
                     use std::os::windows::fs::MetadataExt;
                     require(
                         m.file_attributes() & 0x400 == 0,
-                        "La ruta atraviesa un punto de reanálisis.",
+                        "errors.fs.reparsePointPath",
                     )?;
                 }
             }
@@ -68,7 +65,7 @@ pub fn physical(path: &Path) -> Result<PathBuf> {
             suffix.push(
                 existing
                     .file_name()
-                    .ok_or_else(|| Error::new("Ruta inválida"))?
+                    .ok_or_else(|| Error::new("errors.fs.invalidPath"))?
                     .to_owned(),
             );
             existing.pop();
@@ -116,7 +113,7 @@ pub fn parent(root: &Dir, relative: &str) -> Result<(Dir, String)> {
             && parts.iter().all(|p| {
                 !p.is_empty() && *p != "." && *p != ".." && !p.contains(['\\', ':', '\0'])
             }),
-        "Ruta relativa insegura.",
+        "errors.fs.unsafeRelativePath",
     )?;
     let mut dir = root.try_clone()?;
     for p in &parts[..parts.len() - 1] {
@@ -139,22 +136,20 @@ pub fn open(root: &Dir, relative: &str, write: bool, create_new: bool) -> Result
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = dir.open_with(name, &options)?.into_std();
-    require(
-        file.metadata()?.is_file(),
-        "Se esperaba un archivo regular.",
-    )?;
+    require(file.metadata()?.is_file(), "errors.fs.regularFileExpected")?;
     Ok(file)
 }
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let root = directory(
-        path.parent().ok_or_else(|| Error::new("Ruta inválida"))?,
+        path.parent()
+            .ok_or_else(|| Error::new("errors.fs.invalidPath"))?,
         false,
     )?;
     let mut file = open(
         &root,
         path.file_name()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| Error::new("Ruta inválida"))?,
+            .ok_or_else(|| Error::new("errors.fs.invalidPath"))?,
         false,
         false,
     )?;
@@ -162,7 +157,7 @@ pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Read::by_ref(&mut file)
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
-    require(bytes.len() <= limit, "Archivo demasiado grande.")?;
+    require(bytes.len() <= limit, "errors.fs.fileTooLarge")?;
     Ok(bytes)
 }
 pub fn json(path: &Path) -> Result<Value> {
@@ -188,17 +183,18 @@ pub fn sync(_dir: &Dir) -> Result<()> {
 }
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = directory(
-        path.parent().ok_or_else(|| Error::new("Ruta inválida"))?,
+        path.parent()
+            .ok_or_else(|| Error::new("errors.fs.invalidPath"))?,
         true,
     )?;
     let name = path
         .file_name()
         .and_then(|x| x.to_str())
-        .ok_or_else(|| Error::new("Ruta inválida"))?;
+        .ok_or_else(|| Error::new("errors.fs.invalidPath"))?;
     if let Ok(m) = dir.symlink_metadata(name) {
         require(
             !m.file_type().is_symlink() && m.is_file(),
-            "Destino inseguro.",
+            "errors.fs.unsafeDestination",
         )?;
     }
     let temp = format!(".ember-tmp-{}", uuid::Uuid::new_v4().simple());
@@ -237,7 +233,7 @@ pub fn hash(file: &mut File, md5: bool) -> Result<String> {
     let after = file.metadata()?;
     require(
         before.len() == after.len() && before.modified()? == after.modified()?,
-        "El archivo cambió durante la verificación.",
+        "errors.fs.fileChangedDuringVerification",
     )?;
     Ok(if md5 {
         format!("{:x}", md.finalize())
@@ -247,7 +243,8 @@ pub fn hash(file: &mut File, md5: bool) -> Result<String> {
 }
 pub fn hash_path(path: &Path, md5: bool) -> Result<String> {
     let dir = directory(
-        path.parent().ok_or_else(|| Error::new("Ruta inválida"))?,
+        path.parent()
+            .ok_or_else(|| Error::new("errors.fs.invalidPath"))?,
         false,
     )?;
     hash(
@@ -256,7 +253,7 @@ pub fn hash_path(path: &Path, md5: bool) -> Result<String> {
             path.file_name()
                 .unwrap()
                 .to_str()
-                .ok_or_else(|| Error::new("Ruta inválida"))?,
+                .ok_or_else(|| Error::new("errors.fs.invalidPath"))?,
             false,
             false,
         )?,
@@ -278,9 +275,9 @@ impl Lock {
             options.mode(0o600);
         }
         let file = dir.open_with(name, &options)?.into_std();
-        require(file.metadata()?.is_file(), "Bloqueo inseguro.")?;
+        require(file.metadata()?.is_file(), "errors.fs.unsafeLock")?;
         file.try_lock_exclusive()
-            .map_err(|_| Error::new("La instalación está en uso por otra operación."))?;
+            .map_err(|_| Error::new("errors.fs.installationInUse"))?;
         Ok(Self(file))
     }
     pub fn game(path: &Path) -> Result<Self> {
@@ -294,7 +291,7 @@ impl Lock {
                     state["phase"].as_str(),
                     Some("committed" | "files_verified" | "rolled_back")
                 ),
-                "La actualización necesita recuperación.",
+                "errors.fs.updateNeedsRecovery",
             )?;
         }
         Ok(lock)
@@ -302,12 +299,14 @@ impl Lock {
 }
 pub fn publish(source: &Path, dest: &Path) -> Result<()> {
     let root = directory(
-        source.parent().ok_or_else(|| Error::new("Ruta inválida"))?,
+        source
+            .parent()
+            .ok_or_else(|| Error::new("errors.fs.invalidPath"))?,
         false,
     )?;
     require(
         source.parent() == dest.parent(),
-        "La publicación debe estar en la misma carpeta.",
+        "errors.fs.sameFolderRequired",
     )?;
     #[cfg(unix)]
     let a = source.file_name().unwrap();
@@ -316,8 +315,10 @@ pub fn publish(source: &Path, dest: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-        let a = std::ffi::CString::new(a.as_bytes()).map_err(|_| Error::new("Ruta inválida"))?;
-        let b = std::ffi::CString::new(b.as_bytes()).map_err(|_| Error::new("Ruta inválida"))?;
+        let a = std::ffi::CString::new(a.as_bytes())
+            .map_err(|_| Error::new("errors.fs.invalidPath"))?;
+        let b = std::ffi::CString::new(b.as_bytes())
+            .map_err(|_| Error::new("errors.fs.invalidPath"))?;
         if unsafe {
             libc::renameat2(
                 root.as_raw_fd(),
@@ -334,8 +335,10 @@ pub fn publish(source: &Path, dest: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
-        let a = std::ffi::CString::new(a.as_bytes()).map_err(|_| Error::new("Ruta inválida"))?;
-        let b = std::ffi::CString::new(b.as_bytes()).map_err(|_| Error::new("Ruta inválida"))?;
+        let a = std::ffi::CString::new(a.as_bytes())
+            .map_err(|_| Error::new("errors.fs.invalidPath"))?;
+        let b = std::ffi::CString::new(b.as_bytes())
+            .map_err(|_| Error::new("errors.fs.invalidPath"))?;
         if unsafe {
             libc::renameatx_np(
                 root.as_raw_fd(),

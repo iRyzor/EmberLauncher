@@ -16,7 +16,7 @@ pub fn installed(i: Option<&Installation>) -> Result<Value> {
         let v: Value = serde_json::from_slice(&fs::read(&upf, 1048576)?)?;
         require(
             v["game_id"] == GAME && v["local_version"].as_u64().is_some(),
-            "Versión instalada inesperada.",
+            "errors.updates.unexpectedInstalledVersion",
         )?;
         value["distribution_version"] = v["local_version"].clone();
     }
@@ -26,7 +26,10 @@ pub fn installed(i: Option<&Installation>) -> Result<Value> {
         let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.execute_batch("PRAGMA query_only=ON")?;
         let (count,total,invalid):(u64,u64,Option<u64>)=connection.query_row("SELECT COUNT(*),COALESCE(SUM(file_size),0),SUM(CASE WHEN typeof(file_size) != 'integer' OR file_size<0 THEN 1 ELSE 0 END) FROM installed_info",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        require(invalid.unwrap_or(0) == 0, "Inventario instalado inválido.")?;
+        require(
+            invalid.unwrap_or(0) == 0,
+            "errors.updates.invalidInstalledInventory",
+        )?;
         value["tracked_files"] = json!(count);
         value["tracked_bytes"] = json!(total);
     }
@@ -35,12 +38,12 @@ pub fn installed(i: Option<&Installation>) -> Result<Value> {
 pub fn published(raw: &Value, installed: u64) -> Result<Value> {
     let latest = raw["live_version"]
         .as_u64()
-        .ok_or_else(|| Error::new("STOVE no devolvió una versión publicada válida."))?;
+        .ok_or_else(|| Error::new("errors.stove.invalidPublishedVersion"))?;
     let location = raw["live_project_file_url"]
         .as_str()
         .filter(|s| !s.is_empty())
         .or(raw["live_project_url"].as_str())
-        .ok_or_else(|| Error::new("STOVE no devolvió un manifiesto válido."))?;
+        .ok_or_else(|| Error::new("errors.stove.invalidManifest"))?;
     let url = manifest::url(location, latest)?;
     Ok(
         json!({"game_id":GAME,"distribution_version":installed,"published_version":latest,"remote_checked":true,"update_available":latest>installed,"remote_older":latest<installed,"project_url":url}),
@@ -51,16 +54,16 @@ pub fn summary(folder: &Path) -> Result<Value> {
     let receipt = fs::json(&folder.join("prepared.json"))?;
     require(
         receipt["manifest_sha256"].as_str() == Some(fs::sha(&raw).as_str()),
-        "El manifiesto cambió.",
+        "errors.transaction.manifestChanged",
     )?;
     let version = receipt["published_version"]
         .as_u64()
-        .ok_or_else(|| Error::new("Versión preparada inválida"))?;
+        .ok_or_else(|| Error::new("errors.updates.invalidPreparedVersion"))?;
     manifest::parse(&raw, version)?;
     let entries = receipt["entries"]
         .as_array()
-        .ok_or_else(|| Error::new("Preparación inválida"))?;
-    let changes:Vec<_>=entries.iter().filter(|x|matches!(x["status"].as_str(),Some("missing"|"modified"|"remove"))).map(|x|json!({"path":x["path"],"action":if x["kind"]=="R"{"eliminar"}else if x["status"]=="missing"{"crear"}else{"reemplazar"}})).collect();
+        .ok_or_else(|| Error::new("errors.updates.invalidPreparation"))?;
+    let changes:Vec<_>=entries.iter().filter(|x|matches!(x["status"].as_str(),Some("missing"|"modified"|"remove"))).map(|x|json!({"path":x["path"],"action":if x["kind"]=="R"{"delete"}else if x["status"]=="missing"{"create"}else{"replace"}})).collect();
     Ok(
         json!({"installed_version":receipt["distribution_version"],"published_version":version,"download_bytes":receipt["download_bytes"],"change_count":changes.len(),"changes":changes}),
     )
@@ -76,7 +79,7 @@ pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
     let version = summary["published_version"].as_u64().unwrap();
     for item in receipt["staged"]
         .as_array()
-        .ok_or_else(|| Error::new("Preparación inválida"))?
+        .ok_or_else(|| Error::new("errors.updates.invalidPreparation"))?
     {
         if manifest::folded(item["path"].as_str().unwrap_or("")) == "bin/basesdk.dll" {
             let dir = fs::directory(folder, false)?;
@@ -84,11 +87,14 @@ pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
                 &dir,
                 item["staged_file"]
                     .as_str()
-                    .ok_or_else(|| Error::new("SDK inválido"))?,
+                    .ok_or_else(|| Error::new("errors.launch.invalidSdk"))?,
                 false,
                 false,
             )?;
-            require(sdk_supported(&fs::hash(&mut sdk,false)?),"Esta actualización cambia el SDK de STOVE. Hace falta validar su compatibilidad antes de aplicarla.")?;
+            require(
+                sdk_supported(&fs::hash(&mut sdk, false)?),
+                "errors.updates.sdkChangeNeedsValidation",
+            )?;
         }
     }
     if receipt["fresh_install"] == true {
@@ -96,7 +102,7 @@ pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
     }
     require(
         installed(Some(i))?["distribution_version"] == receipt["distribution_version"],
-        "La versión instalada cambió.",
+        "errors.updates.installedVersionChanged",
     )?;
     let mut tx = transaction::Transaction::new(&i.game(), folder)?;
     tx.apply(&raw, version, &receipt, Some(i), |_| Ok(()))?;
@@ -129,7 +135,7 @@ pub fn inventory_schema(connection: &Connection) -> Result<()> {
                 ("file_size".into(), "BIGINT".into()),
                 ("file_hash".into(), "VARCHAR(32)".into()),
             ],
-        "Esquema del inventario no compatible.",
+        "errors.updates.unsupportedInventorySchema",
     )
 }
 pub fn metadata(
@@ -144,7 +150,7 @@ pub fn metadata(
     let mut value;
     let output = work.join("inventory.sqlite");
     fs::physical(&output)?;
-    require(!output.exists(), "Inventario temporal ya existente.")?;
+    require(!output.exists(), "errors.updates.tempInventoryExists")?;
     if let Some(expected) = expected {
         let db = folder.join("cacheii.db");
         let upf = folder.join(format!("GameManifest_{GAME}.upf"));
@@ -152,7 +158,7 @@ pub fn metadata(
         value = fs::json(&upf)?;
         require(
             value["game_id"] == GAME && value["local_version"].as_u64() == Some(expected),
-            "La versión instalada cambió.",
+            "errors.updates.installedVersionChanged",
         )?;
         let connection = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         connection.busy_timeout(std::time::Duration::from_millis(100))?;
@@ -160,9 +166,9 @@ pub fn metadata(
         connection.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
         let busy: u64 =
             connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        require(busy == 0, "Inventario en uso.")?;
+        require(busy == 0, "errors.updates.inventoryInUse")?;
         let mode: String = connection.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
-        require(mode == "delete", "No se pudo normalizar el inventario.")?;
+        require(mode == "delete", "errors.updates.normalizeInventoryFailed")?;
         connection.backup(rusqlite::DatabaseName::Main, &output, None)?;
     } else {
         value = json!({"local_version":version,"files":[],"locale":"kr","env":"","game_id":GAME,"install_path":i.windows(&i.game())?,"game_title":"Chaos Zero Nightmare","type_code":1,"grades":[],"project_url":manifest::default_url(version)});
@@ -189,7 +195,7 @@ pub fn metadata(
     }
     transaction.commit()?;
     let integrity: String = target.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
-    require(integrity == "ok", "Inventario inválido.")?;
+    require(integrity == "ok", "errors.updates.invalidInventory")?;
     drop(target);
     value["local_version"] = json!(version);
     value["project_url"] = json!(manifest::default_url(version));

@@ -4,6 +4,7 @@ use crate::{
     download, fs,
     install::{self, Installation},
     launch::Launcher,
+    msg, msg_with,
     processes::{self, Tracker},
     require, runtime, text, updates, Error, Result,
 };
@@ -25,11 +26,11 @@ pub struct Engine {
     pub client: Option<Client>,
     pub session: Option<Session>,
     pub phase: String,
-    pub detail: String,
+    pub detail: Value,
     pub image: Option<String>,
     pub reauth: bool,
     pub remember_session: bool,
-    pub account_warning: Option<String>,
+    pub account_warning: Option<Value>,
     restore_attempted: bool,
     saved_refresh_hash: Option<String>,
     pub launcher: Option<Launcher>,
@@ -67,7 +68,7 @@ impl Engine {
             client: None,
             session: None,
             phase: "signed_out".into(),
-            detail: "Conecta tu cuenta para jugar.".into(),
+            detail: msg("auth.connectToPlay"),
             image: None,
             reauth: false,
             remember_session: settings["remember_session"] == true,
@@ -108,9 +109,10 @@ impl Engine {
     }
     fn ready_client(&mut self) -> Result<()> {
         if self.client.is_none() {
-            let i = self.installation.as_ref().ok_or_else(|| {
-                Error::new("Selecciona la instalación de Chaos Zero Nightmare en Ajustes.")
-            })?;
+            let i = self
+                .installation
+                .as_ref()
+                .ok_or_else(|| Error::new("errors.install.selectInSettings"))?;
             self.client = Some(Client::new(i)?);
         }
         Ok(())
@@ -142,7 +144,7 @@ impl Engine {
                 if crate::remember::save(session).is_err() {
                     // Never retry a potentially superseded refresh credential on the next start.
                     let _ = crate::remember::delete();
-                    self.account_warning = Some("No se pudo guardar la sesión en el almacén seguro. Desactiva Recordar sesión o vuelve a conectar mediante QR al reiniciar.".into());
+                    self.account_warning = Some(msg("warnings.session.vaultSaveFailed"));
                     let _ = self.set_remember(false);
                 } else {
                     self.account_warning = None;
@@ -165,20 +167,20 @@ impl Engine {
         if self.remember_session {
             let _ = self.set_remember(false);
             if crate::remember::delete().is_err() {
-                self.account_warning = Some("No se pudo borrar la sesión del almacén seguro. Desactiva su acceso desde el almacén de credenciales del sistema.".into());
+                self.account_warning = Some(msg("warnings.session.vaultDeleteFailed"));
             }
         }
         self.session = None;
         self.reauth = true;
         self.phase = "session_expired".into();
-        self.detail = "Conecta de nuevo mediante QR para continuar.".into();
+        self.detail = msg("auth.reconnectToContinue");
     }
     fn save_prepared(&self) -> Result<()> {
         let pointer = install::config().join("pending-update.json");
         if let Some(p) = &self.prepared {
             fs::atomic_json(
                 &pointer,
-                &json!({"root":self.installation.as_ref().ok_or_else(||Error::new("Instalación no seleccionada"))?.root,"directory":p}),
+                &json!({"root":self.installation.as_ref().ok_or_else(||Error::new("errors.install.notSelected"))?.root,"directory":p}),
             )
         } else {
             match std::fs::remove_file(pointer) {
@@ -207,7 +209,7 @@ impl Engine {
                 "signed_out"
             }
             .into();
-            self.detail = "El juego se cerró. Puedes iniciar otra partida.".into();
+            self.detail = msg("state.gameClosed");
         }
         if self.busy()
             && matches!(
@@ -241,7 +243,7 @@ impl Engine {
         let detail = launch
             .as_ref()
             .filter(|l| l["phase"] != "idle")
-            .map(|l| text(l, "detail"))
+            .map(|l| l["detail"].clone())
             .unwrap_or_else(|| self.detail.clone());
         let default = install::default_root();
         let suggested = if cfg!(windows) {
@@ -268,24 +270,23 @@ impl Engine {
         self.image = None;
         self.job = Value::Null;
         self.phase = "signed_out".into();
-        self.detail = if self.local["distribution_version"].is_null() {
-            "Destino seleccionado. Conecta tu cuenta para instalar el juego."
+        self.detail = msg(if self.local["distribution_version"].is_null() {
+            "state.destinationSelected"
         } else {
-            "Instalación seleccionada. Conecta tu cuenta para jugar."
-        }
-        .into();
+            "state.installationSelected"
+        });
         Ok(())
     }
     pub fn dispatch(shared: &Shared, action: &str, payload: &Value) -> Value {
         if action == "restore_account" {
-            return json!({"error":"Operación no disponible."});
+            return json!({"error":msg("errors.engine.operationUnavailable")});
         }
         if action == "news" {
             return crate::news::request(payload);
         }
         let mut e = match shared.lock() {
             Ok(e) => e,
-            Err(_) => return json!({"error":"Motor no disponible."}),
+            Err(_) => return json!({"error":msg("errors.engine.unavailable")}),
         };
         if action == "shutdown" {
             e.close();
@@ -302,7 +303,7 @@ impl Engine {
                     e.expire();
                 }
                 let mut state = e.snapshot();
-                state["error"] = json!(error.message);
+                state["error"] = error.message();
                 state
             }
         }
@@ -312,7 +313,7 @@ impl Engine {
             "account_settings" => {
                 require(
                     !self.busy() && !self.active()?,
-                    "Espera a que termine la operación actual.",
+                    "errors.engine.waitForOperation",
                 )?;
                 if let Some(enabled) = payload["remember_session"].as_bool() {
                     if !enabled {
@@ -332,7 +333,7 @@ impl Engine {
                 }
                 require(
                     !self.busy() && !self.active()? && self.image.is_none(),
-                    "Espera a que termine la operación actual.",
+                    "errors.engine.waitForOperation",
                 )?;
                 self.ready_client()?;
                 self.restore_attempted = true;
@@ -340,16 +341,13 @@ impl Engine {
                 return self.action(shared, "restore_account", payload);
             }
             "login" => {
-                require(
-                    !self.active()?,
-                    "Cierra el juego antes de cambiar de sesión.",
-                )?;
-                require(!self.busy(), "Espera a que termine la operación actual.")?;
+                require(!self.active()?, "errors.session.closeGameBeforeSwitch")?;
+                require(!self.busy(), "errors.engine.waitForOperation")?;
                 self.ready_client()?;
                 self.session = None;
                 self.image = Some(self.client.as_mut().unwrap().begin()?);
                 self.phase = "qr_pending".into();
-                self.detail = "Escanea el QR con la app de STOVE y confirma el acceso.".into();
+                self.detail = msg("auth.qr.scanAndConfirm");
                 self.last_poll = None;
             }
             "poll" => {
@@ -362,7 +360,7 @@ impl Engine {
                     let (status, session) = self
                         .client
                         .as_mut()
-                        .ok_or_else(|| Error::new("Genera un QR nuevo."))?
+                        .ok_or_else(|| Error::new("errors.auth.generateNewQr"))?
                         .poll()?;
                     if status == 2 {
                         self.session = session;
@@ -370,40 +368,37 @@ impl Engine {
                         self.reauth = false;
                         self.persist_session();
                         self.phase = "ready".into();
-                        self.detail = "Cuenta conectada. Todo listo para jugar.".into();
+                        self.detail = msg("state.accountConnected");
                     } else if matches!(status, 3 | 4) {
                         self.image = None;
                         self.phase = "qr_expired".into();
-                        self.detail = "El código ha vencido. Genera otro para continuar.".into();
+                        self.detail = msg("state.qrExpired");
                     }
                 }
             }
             "logout" => {
-                require(
-                    !self.active()?,
-                    "Cierra el juego antes de desconectar la cuenta.",
-                )?;
-                require(!self.busy(), "Espera a que termine la operación actual.")?;
+                require(!self.active()?, "errors.session.closeGameBeforeDisconnect")?;
+                require(!self.busy(), "errors.engine.waitForOperation")?;
                 let had_remembered = self.remember_session;
                 self.set_remember(false)?;
                 if had_remembered && crate::remember::delete().is_err() {
-                    self.account_warning = Some("No se pudo borrar la sesión del almacén seguro. Desactiva su acceso desde el almacén de credenciales del sistema.".into());
+                    self.account_warning = Some(msg("warnings.session.vaultDeleteFailed"));
                 }
                 self.session = None;
                 self.client = None;
                 self.image = None;
                 self.reauth = false;
                 self.phase = "signed_out".into();
-                self.detail = "Sesión desconectada.".into();
+                self.detail = msg("state.sessionDisconnected");
             }
             "launch" => {
-                require(self.session.is_some(), "Conecta tu cuenta para jugar.")?;
-                require(!self.busy(), "Espera a que termine la operación actual.")?;
-                require(!self.active()?, "El juego ya está en ejecución.")?;
+                require(self.session.is_some(), "auth.connectToPlay")?;
+                require(!self.busy(), "errors.engine.waitForOperation")?;
+                require(!self.active()?, "errors.launch.alreadyRunning")?;
                 let i = self
                     .installation
                     .as_ref()
-                    .ok_or_else(|| Error::new("Selecciona una instalación."))?
+                    .ok_or_else(|| Error::new("errors.install.select"))?
                     .clone();
                 processes::idle(&i)?;
                 self.launcher.take();
@@ -429,7 +424,7 @@ impl Engine {
             "cancel_download" => {
                 require(
                     self.busy() && self.job["kind"] == "prepare",
-                    "No hay ninguna descarga en curso.",
+                    "errors.updates.noDownloadInProgress",
                 )?;
                 self.cancel.store(true, Ordering::Relaxed);
                 self.job["cancelling"] = json!(true);
@@ -439,15 +434,15 @@ impl Engine {
                 let runner = text(payload, "runner");
                 require(
                     !root.is_empty() && !runner.is_empty(),
-                    "Indica la carpeta Smilegate y el ejecutable Wine.",
+                    "errors.install.specifyFolderAndWine",
                 )?;
                 require(
                     self.session.is_none() && !self.busy() && !self.active()?,
-                    "Desconecta la cuenta antes de cambiar la instalación.",
+                    "errors.install.disconnectBeforeChangeInstall",
                 )?;
                 require(
                     cfg!(windows) || runtime::resolve(&runner).is_some(),
-                    "No se encontró el ejecutable Wine indicado.",
+                    "errors.runtime.wineNotFound",
                 )?;
                 if let Some(env) = payload["env"].as_str() {
                     install::parse_env(env)?;
@@ -482,62 +477,50 @@ impl Engine {
             | "uninstall"
             | "stop_game"
             | "force_stop_game" => {
-                require(!self.busy(), "Hay otra operación en curso.")?;
+                require(!self.busy(), "errors.engine.operationInProgress")?;
                 if action == "restore_account" {
                     require(
                         self.restore_attempted
                             && self.remember_session
                             && self.session.is_none()
                             && self.image.is_none(),
-                        "Operación no disponible.",
+                        "errors.engine.operationUnavailable",
                     )?;
                 }
                 if matches!(action, "renew_session" | "check_updates" | "prepare") {
-                    require(self.session.is_some(), "Conecta tu cuenta para continuar.")?;
+                    require(self.session.is_some(), "auth.connectToContinue")?;
                     self.ready_client()?;
                 }
                 if matches!(
                     action,
                     "apply_update" | "recover_update" | "prepare_dependencies" | "uninstall"
                 ) {
-                    require(
-                        !self.active()?,
-                        "Cierra el juego antes de modificar archivos.",
-                    )?;
+                    require(!self.active()?, "errors.processes.closeGameBeforeModify")?;
                 }
                 if action == "apply_update" {
-                    require(
-                        self.prepared.is_some(),
-                        "Primero prepara los archivos de la actualización.",
-                    )?;
+                    require(self.prepared.is_some(), "errors.updates.prepareFilesFirst")?;
                 }
                 if action == "bootstrap" {
                     require(
                         self.session.is_none() && !self.active()?,
-                        "Cierra el juego y desconecta la cuenta antes de crear otro prefijo.",
+                        "errors.install.closeGameForNewPrefix",
                     )?;
                     require(
                         !text(payload, "prefix").is_empty() && !text(payload, "runner").is_empty(),
-                        "Indica la carpeta del prefijo nuevo y el ejecutable Wine.",
+                        "errors.install.specifyPrefixAndWine",
                     )?;
                     require(
                         cfg!(windows) || runtime::resolve(&text(payload, "runner")).is_some(),
-                        "No se encontró el ejecutable Wine indicado.",
+                        "errors.runtime.wineNotFound",
                     )?;
                     self.image = None;
                 }
                 if action == "uninstall" {
-                    require(
-                        payload["confirmed"] == true,
-                        "Confirma la ruta del juego antes de desinstalar.",
-                    )?;
-                    require(
-                        self.session.is_none(),
-                        "Desconecta la cuenta antes de desinstalar.",
-                    )?;
+                    require(payload["confirmed"] == true, "errors.uninstall.confirmPath")?;
+                    require(self.session.is_none(), "errors.uninstall.disconnectFirst")?;
                     require(
                         self.prepared.is_none() && !updates::recovery(self.installation.as_ref()),
-                        "Completa o recupera la actualización pendiente antes de desinstalar.",
+                        "errors.uninstall.finishPendingUpdate",
                     )?;
                     self.image = None;
                     self.launcher.take();
@@ -550,7 +533,7 @@ impl Engine {
                 let tracker = if matches!(action, "stop_game" | "force_stop_game") {
                     require(
                         self.launcher.is_some() && self.tracker.is_some(),
-                        "No hay una partida iniciada por Ember.",
+                        "errors.launch.noEmberGame",
                     )?;
                     self.tracker.take()
                 } else {
@@ -584,7 +567,12 @@ impl Engine {
                 let shared = shared.clone();
                 std::thread::spawn(move || {
                     let mut worker = context;
-                    let outcome=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||worker.run(&shared,&action,&payload))).unwrap_or_else(|_|Err(Error::new("No se pudo completar la operación. Revisa el estado de recuperación antes de iniciar el juego.")));
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        worker.run(&shared, &action, &payload)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(Error::new("errors.engine.operationFailedCheckRecovery"))
+                    });
                     if let Ok(mut e) = shared.lock() {
                         if e.closed {
                             // Closing the window must not discard an already rotated refresh token.
@@ -613,7 +601,7 @@ impl Engine {
                             }
                             if action == "restore_account" && e.session.is_some() {
                                 e.phase = "ready".into();
-                                e.detail = "Cuenta conectada. Todo listo para jugar.".into();
+                                e.detail = msg("state.accountConnected");
                                 e.reauth = false;
                             }
                         }
@@ -630,7 +618,7 @@ impl Engine {
                             let runner =
                                 worker.new_runner.take().unwrap_or_else(|| e.runner.clone());
                             if let Err(error) = e.select(i, runner) {
-                                e.job = json!({"kind":action,"running":false,"error":error.message,"result":null});
+                                e.job = json!({"kind":action,"running":false,"error":error.message(),"result":null});
                                 return;
                             }
                         }
@@ -647,7 +635,7 @@ impl Engine {
                                 "signed_out"
                             }
                             .into();
-                            e.detail = "El juego se cerró. Puedes iniciar otra partida.".into();
+                            e.detail = msg("state.gameClosed");
                         }
                         if outcome.is_ok()
                             && matches!(
@@ -662,9 +650,7 @@ impl Engine {
                             if action == "uninstall" {
                                 e.updates = Value::Null;
                                 e.phase = "signed_out".into();
-                                e.detail =
-                                    "Juego enviado a la papelera. Puedes volver a instalarlo."
-                                        .into();
+                                e.detail = msg("uninstall.result.trashed");
                             } else if e.updates.is_object() {
                                 e.updates["distribution_version"] =
                                     e.local["distribution_version"].clone();
@@ -684,13 +670,13 @@ impl Engine {
                                 if error.expired {
                                     e.expire();
                                 }
-                                e.job["error"] = json!(error.message);
+                                e.job["error"] = error.message();
                             }
                         }
                     }
                 });
             }
-            _ => return Err(Error::new("Operación no disponible.")),
+            _ => return Err(Error::new("errors.engine.operationUnavailable")),
         }
         Ok(())
     }
@@ -768,7 +754,7 @@ impl Worker {
             let tracker = self
                 .tracker
                 .as_mut()
-                .ok_or_else(|| Error::new("Partida no disponible"))?;
+                .ok_or_else(|| Error::new("errors.launch.sessionUnavailable"))?;
             if !tracker.refresh()? {
                 if let Some(l) = self.launcher.as_mut() {
                     l.close();
@@ -784,7 +770,7 @@ impl Worker {
         let i = self
             .installation
             .as_ref()
-            .ok_or_else(|| Error::new("Selecciona una instalación en Ajustes."))?;
+            .ok_or_else(|| Error::new("errors.install.selectInSettingsShort"))?;
         match action {
             "check_updates" | "prepare" => {
                 let installed = self.local["distribution_version"].as_u64().unwrap_or(0);
@@ -846,13 +832,13 @@ impl Worker {
                 i,
                 self.prepared
                     .as_deref()
-                    .ok_or_else(|| Error::new("Primero prepara la actualización."))?,
+                    .ok_or_else(|| Error::new("errors.updates.prepareFirst"))?,
             ),
             "recover_update" => updates::recover(i),
             "verify" => {
                 let version = self.local["distribution_version"]
                     .as_u64()
-                    .ok_or_else(|| Error::new("No se conoce la versión instalada."))?;
+                    .ok_or_else(|| Error::new("errors.updates.unknownInstalledVersion"))?;
                 let raw = crate::manifest::fetch(version, None)?;
                 let plan = crate::manifest::plan(&i.game(), &raw, version)?;
                 let files = plan["entries"].as_array().unwrap();
@@ -864,7 +850,7 @@ impl Worker {
                 runtime::prepare(i, &self.runner, &self.helper, |v| progress(shared, v))
             }
             "uninstall" => uninstall(i, &text(payload, "path")),
-            _ => Err(Error::new("Operación no disponible.")),
+            _ => Err(Error::new("errors.engine.operationUnavailable")),
         }
     }
 }
@@ -876,14 +862,19 @@ fn progress(shared: &Shared, value: Value) {
         if value["phase"] == "runtime_download" {
             let downloaded = value["downloaded_bytes"].as_f64().unwrap_or(0.0) / 1048576.0;
             let total = value["total_bytes"].as_f64().unwrap_or(0.0) / 1048576.0;
-            e.job["detail"] = json!(if total > 0.0 {
-                format!("Descargando WebView2 de Microsoft: {downloaded:.0} / {total:.0} MiB.")
+            e.job["detail"] = if total > 0.0 {
+                msg_with(
+                    "runtime.webview2DownloadingProgress",
+                    json!({"downloaded":format!("{downloaded:.0}"),"total":format!("{total:.0}")}),
+                )
             } else {
-                format!("Descargando WebView2 de Microsoft: {downloaded:.0} MiB.")
-            });
+                msg_with(
+                    "runtime.webview2Downloading",
+                    json!({"downloaded":format!("{downloaded:.0}")}),
+                )
+            };
         } else if value["phase"] == "runtime_install" {
-            e.job["detail"] =
-                json!("Instalando WebView2 en el entorno seleccionado. Puede tardar unos minutos…");
+            e.job["detail"] = json!("runtime.installingWebview2");
         } else {
             e.job["progress"] = value;
         }
@@ -893,7 +884,7 @@ pub fn uninstall(i: &Installation, confirmed: &str) -> Result<Value> {
     let game = i.game();
     require(
         confirmed == game.to_string_lossy(),
-        "La instalación seleccionada cambió. Revisa de nuevo la ruta.",
+        "errors.install.selectedChanged",
     )?;
     fs::physical(&game)?;
     require(
@@ -901,7 +892,7 @@ pub fn uninstall(i: &Installation, confirmed: &str) -> Result<Value> {
             && updates::installed(Some(i))?["distribution_version"]
                 .as_u64()
                 .is_some(),
-        "No se pudo verificar la instalación seleccionada.",
+        "errors.install.selectedVerifyFailed",
     )?;
     i.executable()?;
     #[cfg(unix)]
@@ -911,7 +902,7 @@ pub fn uninstall(i: &Installation, confirmed: &str) -> Result<Value> {
         let meta = game.metadata()?;
         require(
             parent.dev() == meta.dev() && parent.ino() != meta.ino(),
-            "No se puede desinstalar una carpeta que sea un punto de montaje.",
+            "errors.uninstall.mountPoint",
         )?;
     }
     processes::idle(i)?;
@@ -924,13 +915,12 @@ pub fn uninstall(i: &Installation, confirmed: &str) -> Result<Value> {
         let held = _lock.0.metadata()?;
         require(
             current.dev() == held.dev() && current.ino() == held.ino(),
-            "La instalación cambió durante la operación.",
+            "errors.install.changedDuringOperation",
         )?;
     }
     if cfg!(target_os = "linux") {
-        let executable = which::which("gio").map_err(|_| {
-            Error::new("Se necesita gio para enviar el juego a la papelera del sistema.")
-        })?;
+        let executable =
+            which::which("gio").map_err(|_| Error::new("errors.uninstall.gioRequired"))?;
         let mut c = std::process::Command::new(executable);
         c.arg("trash")
             .arg("--")
@@ -940,15 +930,14 @@ pub fn uninstall(i: &Installation, confirmed: &str) -> Result<Value> {
             .stderr(std::process::Stdio::null());
         require(
             runtime::run(&mut c, 30)?.success(),
-            "No se pudo enviar el juego a la papelera.",
+            "errors.uninstall.trashFailed",
         )?;
     } else {
-        trash::delete(&game)
-            .map_err(|_| Error::new("No se pudo enviar el juego a la papelera."))?;
+        trash::delete(&game).map_err(|_| Error::new("errors.uninstall.trashFailed"))?;
     }
     require(
         std::fs::symlink_metadata(&game).is_err(),
-        "No se pudo enviar el juego a la papelera. Revisa la carpeta antes de reintentar.",
+        "errors.uninstall.trashFailedReview",
     )?;
     Ok(json!({"uninstalled":true,"trashed":true,"path":game}))
 }

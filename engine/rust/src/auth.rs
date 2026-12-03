@@ -37,42 +37,120 @@ impl Session {
         text(&self.0, "member_no")
     }
 }
+/// Codes meaning the access/refresh token or login is no longer valid.
+const EXPIRED_CODES: &[i64] = &[
+    40100, 40101, 40102, 40103, 40104, 515, 516, 557, 558, 401000, 9001, 44010,
+];
+/// STOVE envelope code to catalog key. See docs/STOVE_ERROR_CODES.md for what
+/// each code means. Codes with parameters (maintenance windows,
+/// sanctions) and the generic fallback are handled in `stove_error`.
+const CODE_MESSAGES: &[(&[i64], &str)] = &[
+    (&[40302], "errors.stove.platformMaintenance"),
+    (&[49500], "errors.stove.unusualActivity"),
+    (&[43100], "errors.stove.loginProtected"),
+    (&[43106], "errors.stove.tooManyAttempts"),
+    (&[44000, 406302], "errors.stove.identityVerification"),
+    (&[44002], "errors.stove.accountDeletionPending"),
+    (&[44004], "errors.stove.overseasLoginBlocked"),
+    (&[44011, 406304], "errors.stove.emailVerification"),
+    (&[44023], "errors.stove.officialSiteLogin"),
+    (&[900, 406400, 406401], "errors.stove.termsRequired"),
+    (&[701], "errors.stove.passwordUpdate"),
+    (&[920], "errors.stove.membershipExpired"),
+    (&[932, 46501], "errors.stove.designatedPc"),
+    (
+        &[49700, 49701, 49702, 49703],
+        "errors.stove.captchaRequired",
+    ),
+    (&[401401, 403401], "errors.stove.noGamePermission"),
+    (&[403102], "errors.stove.accountProtected"),
+    (&[403103], "errors.stove.policyRestricted"),
+    (&[403500], "errors.stove.refundRestricted"),
+    (&[404200], "errors.stove.termsUnavailable"),
+    (&[406101], "errors.stove.preDownload"),
+    (&[406102, 8000, 8001, 404000], "errors.stove.tryLater"),
+    (&[406201, 406202, 406203], "errors.stove.regionBlocked"),
+    (&[406301], "errors.stove.ageRequirement"),
+    (&[406303], "errors.stove.guardianConsent"),
+    (&[406701], "errors.stove.gameUseCancelled"),
+];
+/// Formats a server timestamp as `YYYY-MM-DD HH:MM` (UTC). Accepts epoch
+/// milliseconds as an integer or numeric string, or an ISO-like
+/// `YYYY-MM-DD...` string whose first 16 characters are kept.
+fn window_end(value: &Value) -> Option<String> {
+    let millis = match value {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse().ok()
+        }
+        Value::String(s) => {
+            let head: String = s
+                .chars()
+                .take(16)
+                .map(|c| if c == 'T' { ' ' } else { c })
+                .collect();
+            let b = head.as_bytes();
+            let shape = b.len() == 16
+                && b[4] == b'-'
+                && b[7] == b'-'
+                && b[10] == b' '
+                && b[13] == b':'
+                && b.iter()
+                    .enumerate()
+                    .all(|(i, c)| matches!(i, 4 | 7 | 10 | 13) || c.is_ascii_digit());
+            return shape.then_some(head);
+        }
+        _ => None,
+    }?;
+    chrono::DateTime::from_timestamp_millis(millis).map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+}
+/// Pure mapping from a failed `ember_protocol::auth::operation` result to the
+/// user-facing error. The server `message` is never read or forwarded.
+pub fn stove_error(result: &Value) -> Error {
+    let kind = result["error"].as_str().unwrap_or("");
+    match kind {
+        "http" => Error {
+            http: result["http_status"].as_i64().map(|s| s as i32),
+            ..Error::with("errors.stove.http", json!({"status":result["http_status"]}))
+        },
+        "network" => Error::new("errors.stove.network"),
+        "tokens" => Error::new("errors.stove.tokens"),
+        "code" | "rejected" => {
+            let Some(code) = result["code"].as_i64() else {
+                return Error::with("errors.stove.rejected", json!({"code":result["code"]}));
+            };
+            if EXPIRED_CODES.contains(&code) {
+                return Error::expired();
+            }
+            if code == 503100 {
+                let window = &result["maintenance"];
+                return match window_end(&window["endDt"]).or_else(|| window_end(&window["end_dt"]))
+                {
+                    Some(end) => Error::with("errors.stove.maintenanceUntil", json!({"end":end})),
+                    None => Error::new("errors.stove.maintenance"),
+                };
+            }
+            if matches!(code, 403101 | 403201 | 403202) {
+                return match window_end(&result["sanction"]["end_dt"]) {
+                    Some(end) => Error::with("errors.stove.sanctionedUntil", json!({"end":end})),
+                    None => Error::new("errors.stove.sanctioned"),
+                };
+            }
+            match CODE_MESSAGES
+                .iter()
+                .find(|(codes, _)| codes.contains(&code))
+            {
+                Some((_, key)) => Error::new(key),
+                None => Error::with("errors.stove.rejected", json!({"code":code})),
+            }
+        }
+        other => Error::with("errors.stove.unexpected", json!({"kind":other})),
+    }
+}
 pub fn checked(kind: u32, value: &Value) -> Result<Value> {
     let mut result = ember_protocol::auth::operation(kind, value);
-    if let Some(kind) = result["error"].as_str() {
-        let error = match kind {
-            "http" => Error {
-                http: result["http_status"].as_i64().map(|s| s as i32),
-                ..Error::new(&format!("STOVE respondió HTTP {}.", result["http_status"]))
-            },
-            "code" | "rejected" => {
-                if result["code"].as_i64() == Some(503100) {
-                    let window = &result["maintenance"];
-                    match window["endDt"].as_i64().map(|ms| {
-                        chrono::DateTime::from_timestamp_millis(ms)
-                            .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
-                    }) {
-                        Some(Some(end)) => Error::new(&format!(
-                            "El juego está en mantenimiento en STOVE hasta el {end} UTC."
-                        )),
-                        _ => Error::new(
-                            "El juego está en mantenimiento en STOVE. Inténtalo de nuevo cuando termine.",
-                        ),
-                    }
-                } else {
-                    Error::new(&format!(
-                        "STOVE rechazó la operación (código {}).",
-                        result["code"]
-                    ))
-                }
-            }
-            "network" => Error::new("No se pudo contactar al servicio de autenticación de STOVE."),
-            "tokens" => Error::new("STOVE no devolvió los tokens esperados."),
-            _ => Error::new(&format!(
-                "STOVE devolvió una respuesta inesperada o la petición no está permitida ({}).",
-                kind
-            )),
-        };
+    if result["error"].is_string() {
+        let error = stove_error(&result);
         wipe(&mut result);
         return Err(error);
     }
@@ -104,7 +182,7 @@ pub fn profile(installation: &Installation) -> Result<Profile> {
         if exe.is_file() && registry.is_file() {
             require(
                 fs::hash_path(&exe, false)? == PROFILE,
-                "El perfil HTTP del launcher requiere una nueva validación.",
+                "errors.protocol.profileNeedsRevalidation",
             )?;
             let reg = fs::directory(&installation.prefix, false)?;
             let file = fs::open(&reg, "user.reg", false, false)?;
@@ -131,19 +209,19 @@ pub fn profile(installation: &Installation) -> Result<Profile> {
                             && val
                                 .bytes()
                                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-                        "CallerDetail no tiene el formato esperado.",
+                        "errors.protocol.callerDetailFormat",
                     )?;
                     matches.push(val.to_owned());
                 }
                 line.zeroize();
             }
-            require(matches.len() == 1, "No se encontró un CallerDetail único.")?;
+            require(matches.len() == 1, "errors.protocol.callerDetailNotUnique")?;
             caller = matches.remove(0);
             let data = fs::read(&exe, 512 * 1024 * 1024)?;
             fn number(data: &[u8], offset: usize, len: usize) -> Result<usize> {
                 let slice = data
                     .get(offset..offset + len)
-                    .ok_or_else(|| Error::new("Perfil PE inválido"))?;
+                    .ok_or_else(|| Error::new("errors.protocol.invalidPeProfile"))?;
                 Ok(slice
                     .iter()
                     .enumerate()
@@ -163,16 +241,16 @@ pub fn profile(installation: &Installation) -> Result<Profile> {
                     if address <= rva && rva + 16 <= address + size {
                         chunks.extend_from_slice(
                             data.get(offset + rva - address..offset + rva - address + 16)
-                                .ok_or_else(|| Error::new("Perfil PE inválido"))?,
+                                .ok_or_else(|| Error::new("errors.protocol.invalidPeProfile"))?,
                         );
                         found = true;
                         break;
                     }
                 }
-                require(found, "No se encontró la constante de versión.")?;
+                require(found, "errors.protocol.versionConstantNotFound")?;
             }
-            suffix =
-                String::from_utf8(chunks).map_err(|_| Error::new("Perfil de versión inválido"))?;
+            suffix = String::from_utf8(chunks)
+                .map_err(|_| Error::new("errors.protocol.invalidVersionProfile"))?;
         }
         if caller.is_empty() {
             let mut random = [0u8; 20];
@@ -183,7 +261,10 @@ pub fn profile(installation: &Installation) -> Result<Profile> {
         fs::atomic_json(&path, &value)?;
         value
     };
-    require(value["profile_hash"] == PROFILE, "Perfil no compatible.")?;
+    require(
+        value["profile_hash"] == PROFILE,
+        "errors.protocol.unsupportedProfile",
+    )?;
     let result = Profile {
         caller: text(&value, "caller_detail"),
         suffix: text(&value, "version_suffix"),
@@ -196,7 +277,7 @@ pub fn profile(installation: &Installation) -> Result<Profile> {
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
             && result.suffix.len() == 64
             && result.suffix.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Perfil no válido.",
+        "errors.protocol.profileNotValid",
     )?;
     Ok(result)
 }
@@ -321,7 +402,7 @@ impl Client {
         let session = text(&challenge, "session");
         let expires = challenge["expires_at"]
             .as_f64()
-            .ok_or_else(|| Error::new("QR inválido"))?;
+            .ok_or_else(|| Error::new("errors.auth.invalidQr"))?;
         require(
             unsafe {
                 ember_protocol::qr::ember_qr_reset(
@@ -331,7 +412,7 @@ impl Client {
                     expires,
                 )
             } == 0,
-            "QR inválido",
+            "errors.auth.invalidQr",
         )?;
         let image = text(&challenge, "image");
         self.challenge = Some(challenge);
@@ -341,7 +422,7 @@ impl Client {
         let challenge = self
             .challenge
             .as_ref()
-            .ok_or_else(|| Error::new("Genera un QR nuevo."))?;
+            .ok_or_else(|| Error::new("errors.auth.generateNewQr"))?;
         let session = text(challenge, "session");
         let raw = Zeroizing::new(serde_json::to_vec(value)?);
         let result = unsafe {
@@ -355,10 +436,7 @@ impl Client {
                 raw.len(),
             )
         };
-        require(
-            result >= 0,
-            "La respuesta QR no coincide o requiere un código nuevo.",
-        )?;
+        require(result >= 0, "errors.auth.qrMismatch")?;
         Ok(result)
     }
     pub fn poll(&mut self) -> Result<(i32, Option<Session>)> {
@@ -370,7 +448,7 @@ impl Client {
             "https://api.onstove.com/auth-secure/v1.0/qr/status",
             &[("session", text(challenge, "session"))],
         )
-        .map_err(|_| Error::new("QR inválido"))?;
+        .map_err(|_| Error::new("errors.auth.invalidQr"))?;
         let mut value = self.request("GET", url.as_str(), Value::Null, false, Value::Null)?;
         let step = self.qr_step(1, &value);
         wipe(&mut value);
@@ -398,7 +476,7 @@ impl Client {
         let current = Zeroizing::new(new.member());
         require(
             previous.is_empty() || current.is_empty() || *previous == *current,
-            "La sesión necesita un nuevo acceso por QR.",
+            "errors.session.expired",
         )
         .map_err(|_| Error::expired())?;
         if current.is_empty() {
@@ -418,7 +496,7 @@ impl Client {
         let new = Session(parsed?);
         require(
             !old.member().is_empty() && old.member() == new.member(),
-            "La sesión guardada corresponde a otra cuenta.",
+            "errors.session.otherAccount",
         )
         .map_err(|_| Error::expired())?;
         Ok(new)
@@ -429,14 +507,15 @@ impl Client {
         operation: impl Fn(&Self, &Session) -> Result<Value>,
     ) -> Result<Value> {
         let old = session.as_ref().ok_or_else(Error::expired)?;
+        // An expired-session envelope code is worth one refresh, like HTTP 401.
         match operation(self, old) {
-            Err(e) if e.http == Some(401) => (),
+            Err(e) if e.http == Some(401) || e.expired => (),
             other => return other,
         }
         let renewed = self.refresh(old)?;
         *session = Some(renewed);
         match operation(self, session.as_ref().unwrap()) {
-            Err(e) if e.http == Some(401) => Err(Error::expired()),
+            Err(e) if e.http == Some(401) || e.expired => Err(Error::expired()),
             other => other,
         }
     }
@@ -452,11 +531,11 @@ impl Client {
         let member = Zeroizing::new(s.member());
         require(
             !member.is_empty() && member.len() <= 32 && member.bytes().all(|c| c.is_ascii_digit()),
-            "La sesión no contiene el identificador necesario para consultar versiones.",
+            "errors.session.missingIdentifier",
         )?;
         let key = Zeroizing::new(format!("{}:{}", *member, self.profile.suffix));
         let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())
-            .map_err(|_| Error::new("Perfil inválido"))?;
+            .map_err(|_| Error::new("errors.protocol.invalidProfile"))?;
         mac.update(GAME.as_bytes());
         let ticket = format!("{:x}", mac.finalize().into_bytes());
         self.request("GET",&format!("https://api.onstove.com/dpms/game/v3.1/live_version?game_id={GAME}&local_version={installed}&pc_room=false"),Value::Null,true,json!({"Authorization":format!("bearer {}",s.token()),"ticket":ticket}))

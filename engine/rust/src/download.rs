@@ -18,13 +18,13 @@ pub fn cancel(flag: &AtomicBool) -> Result<()> {
 pub fn package_url(item: &Value) -> Result<String> {
     let build = item["build"]
         .as_u64()
-        .ok_or_else(|| Error::new("Coordenada inválida"))?;
+        .ok_or_else(|| Error::new("errors.download.invalidCoordinate"))?;
     let chunk = item["chunk"]
         .as_u64()
-        .ok_or_else(|| Error::new("Coordenada inválida"))?;
+        .ok_or_else(|| Error::new("errors.download.invalidCoordinate"))?;
     let start = item["startpos"]
         .as_u64()
-        .ok_or_else(|| Error::new("Coordenada inválida"))?;
+        .ok_or_else(|| Error::new("errors.download.invalidCoordinate"))?;
     let suffix = if start > build {
         format!("v{start}/{build}_{chunk}.gz")
     } else {
@@ -46,10 +46,10 @@ pub fn stage(
     let output = folder.join("verified.bin");
     let size = item["size"]
         .as_u64()
-        .ok_or_else(|| Error::new("Tamaño inválido"))?;
+        .ok_or_else(|| Error::new("errors.download.invalidSize"))?;
     let total = item["packed_size"]
         .as_u64()
-        .ok_or_else(|| Error::new("Tamaño inválido"))?;
+        .ok_or_else(|| Error::new("errors.download.invalidSize"))?;
     cancel(flag)?;
     if manifest::verified(&output, size, item["md5"].as_str().unwrap_or(""))? {
         progress(total, total);
@@ -59,7 +59,7 @@ pub fn stage(
         if let Ok(m) = dir.symlink_metadata(name) {
             require(
                 m.is_file() && !m.file_type().is_symlink(),
-                "Archivo de caché inseguro.",
+                "errors.fs.unsafeCacheFile",
             )?;
         }
     }
@@ -68,7 +68,7 @@ pub fn stage(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()
-        .map_err(|_| Error::new("No se pudo descargar el paquete."))?;
+        .map_err(|_| Error::new("errors.download.packageDownloadFailed"))?;
     for attempt in 0..3 {
         cancel(flag)?;
         let mut offset = dir
@@ -92,7 +92,7 @@ pub fn stage(
         let action = (|| -> Result<()> {
             let mut response = request
                 .send()
-                .map_err(|_| Error::new("Descarga interrumpida."))?;
+                .map_err(|_| Error::new("errors.download.interrupted"))?;
             let append = match response.status().as_u16() {
                 206 => {
                     require(
@@ -101,7 +101,7 @@ pub fn stage(
                             .get("Content-Range")
                             .and_then(|v| v.to_str().ok())
                             == Some(format!("bytes {offset}-{}/{total}", total - 1).as_str()),
-                        "Respuesta parcial inesperada.",
+                        "errors.download.unexpectedPartialResponse",
                     )?;
                     true
                 }
@@ -109,7 +109,7 @@ pub fn stage(
                     offset = 0;
                     false
                 }
-                _ => return Err(Error::new("Respuesta de paquete inesperada.")),
+                _ => return Err(Error::new("errors.download.unexpectedPackageResponse")),
             };
             let mut opts = cap_std::fs::OpenOptions::new();
             opts.write(true)
@@ -130,11 +130,11 @@ pub fn stage(
                         break;
                     }
                     offset += n as u64;
-                    require(offset <= total, "Paquete mayor que el manifiesto.")?;
+                    require(offset <= total, "errors.download.packageLargerThanManifest")?;
                     target.write_all(&buffer[..n])?;
                     progress(offset, total);
                 }
-                require(offset == total, "Descarga interrumpida.")
+                require(offset == total, "errors.download.interrupted")
             })();
             target.sync_all()?;
             result
@@ -154,7 +154,7 @@ pub fn stage(
     cancel(flag)?;
     if !manifest::verified(&packed, total, item["packed_md5"].as_str().unwrap_or(""))? {
         let _ = dir.remove_file("download.gz");
-        return Err(Error::new("La integridad del paquete no coincide."));
+        return Err(Error::new("errors.download.packageIntegrityMismatch"));
     }
     let _ = dir.remove_file("expanded.tmp");
     let input = fs::open(&dir, "download.gz", false, false)?;
@@ -174,17 +174,14 @@ pub fn stage(
                 break;
             }
             count += n as u64;
-            require(
-                count <= size,
-                "Contenido expandido mayor que el manifiesto.",
-            )?;
+            require(count <= size, "errors.download.expandedLargerThanManifest")?;
             digest.update(&buffer[..n]);
             target.write_all(&buffer[..n])?;
         }
         require(
             count == size
                 && Some(format!("{:x}", digest.finalize()).as_str()) == item["md5"].as_str(),
-            "Integridad del contenido expandido inválida.",
+            "errors.download.invalidExpandedIntegrity",
         )?;
         target.sync_all()?;
         drop(target);
@@ -220,15 +217,12 @@ pub fn prepare(
 ) -> Result<Value> {
     let version = published["published_version"]
         .as_u64()
-        .ok_or_else(|| Error::new("Versión inválida"))?;
+        .ok_or_else(|| Error::new("errors.download.invalidVersion"))?;
     let installed = published["distribution_version"].as_u64().unwrap_or(0);
-    require(
-        version >= installed,
-        "La versión publicada es anterior: no se preparará una degradación.",
-    )?;
+    require(version >= installed, "errors.download.downgradeNotAllowed")?;
     require(
         !destination.starts_with(i.game()),
-        "La carpeta temporal debe estar fuera del juego.",
+        "errors.download.tempOutsideGame",
     )?;
     cancel(flag)?;
     progress(json!({"phase":"manifest","downloaded_bytes":0,"total_bytes":0}));
@@ -245,7 +239,7 @@ pub fn prepare(
     } else {
         manifest::plan(&i.game(), &raw, version)?
     };
-    require(plan["blocked"] == false, "Hay archivos bloqueados.")?;
+    require(plan["blocked"] == false, "errors.download.lockedFiles")?;
     let game = i.game();
     let key = fs::sha(&[game.to_string_lossy().as_bytes(), b"\0", raw.as_slice()].concat());
     let work = destination.join(format!("update-{key}"));

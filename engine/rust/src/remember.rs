@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 const SERVICE: &str = "com.emberlauncher.session";
 #[cfg(not(test))]
 const ACCOUNT: &str = "stove-refresh-v1";
-const UNAVAILABLE: &str = "No se pudo acceder al almacén seguro del sistema. La sesión actual sigue disponible en memoria.";
+const UNAVAILABLE: &str = "errors.session.vaultAccessFailed";
 #[cfg(not(test))]
 fn entry() -> Result<keyring::Entry> {
     keyring::Entry::new(SERVICE, ACCOUNT).map_err(|_| Error::new(UNAVAILABLE))
@@ -51,7 +51,7 @@ pub fn save(session: &Session) -> Result<()> {
             .as_str()
             .is_some_and(|s| !s.is_empty() && s.len() <= 32768)
             && !session.member().is_empty(),
-        "La sesión guardada no es válida. Conecta de nuevo mediante QR.",
+        "errors.session.savedInvalid",
     )?;
     let mut value = json!({"version":1,"refresh_token":session.0["refresh_token"],"member_no":session.0["member_no"]});
     let serialized = serde_json::to_string(&value);
@@ -74,9 +74,8 @@ pub fn load() -> Result<Option<Session>> {
     let Some(secret) = read()? else {
         return Ok(None);
     };
-    let mut value: Value = serde_json::from_str(&secret).map_err(|_| {
-        Error::new("La sesión guardada no es válida. Conecta de nuevo mediante QR.")
-    })?;
+    let mut value: Value =
+        serde_json::from_str(&secret).map_err(|_| Error::new("errors.session.savedInvalid"))?;
     let valid = value["version"] == 1
         && value["refresh_token"]
             .as_str()
@@ -87,10 +86,7 @@ pub fn load() -> Result<Option<Session>> {
     if !valid {
         crate::auth::wipe(&mut value);
     }
-    require(
-        valid,
-        "La sesión guardada no es válida. Conecta de nuevo mediante QR.",
-    )?;
+    require(valid, "errors.session.savedInvalid")?;
     Ok(Some(Session(value)))
 }
 #[cfg(test)]

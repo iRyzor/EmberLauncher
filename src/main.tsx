@@ -1,5 +1,5 @@
 import packageMetadata from "../package.json" with { type: "json" };
-import { t, localizeMessage, setLocale, formatNumber } from "./i18n";
+import { t, localize, labelFor, setLocale, formatNumber } from "./i18n";
 import { useLocale } from "./useLocale";
 import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -28,14 +28,20 @@ import {
   AlertCircle,
   Trash2,
 } from "lucide-react";
-import { request, openCreatorProfile, type Snapshot } from "./api";
+import {
+  request,
+  openCreatorProfile,
+  messageOf,
+  type Message,
+  type Snapshot,
+} from "./api";
 import { getVersion } from "@tauri-apps/api/app";
 import "./style.css";
 import { games, type Game } from "./games";
 import { NewsPanel } from "./NewsPanel";
 const initial: Snapshot = {
   phase: "loading",
-  detail: "Conectando con el launcher…",
+  detail: { key: "state.connectingToLauncher" },
   connected: false,
   version: null,
   prepared: false,
@@ -61,13 +67,13 @@ function RunnerPicker({
   if (state.native_game || !state.runners?.length) return null;
   return (
     <label>
-      {t("Versión de Wine o Proton")}
+      {t("settings.wineVersion")}
       <select
         className="runner-select"
         value={state.runners.some((p) => p.path === runner) ? runner : ""}
         onChange={(e) => e.target.value && setRunner(e.target.value)}
       >
-        <option value="">{t("Seleccionar…")}</option>
+        <option value="">{t("common.select")}</option>
         {state.runners.map((p) => (
           <option key={p.path} value={p.path}>
             {p.kind === "proton" ? `Proton · ${p.name}` : `Wine · ${p.name}`}
@@ -79,7 +85,9 @@ function RunnerPicker({
 }
 function App() {
   const locale = useLocale();
-  const [launcherVersion, setLauncherVersion] = useState(packageMetadata.version);
+  const [launcherVersion, setLauncherVersion] = useState(
+    packageMetadata.version,
+  );
   const [state, setState] = useState(initial),
     [page, setPage] = useState("library"),
     [selectedGame, setSelectedGame] = useState<Game | null>(null),
@@ -87,8 +95,8 @@ function App() {
     [setup, setSetup] = useState(false),
     [advanced, setAdvanced] = useState(false),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState(""),
-    [toast, setToast] = useState(""),
+    [error, setError] = useState<Message | null>(null),
+    [toast, setToast] = useState<Message | null>(null),
     [root, setRoot] = useState(""),
     [prefix, setPrefix] = useState(""),
     [env, setEnv] = useState(""),
@@ -116,10 +124,7 @@ function App() {
       if (!inflight.current && revision.current === started) {
         setError(
           (current) =>
-            current ||
-            (e instanceof Error
-              ? e.message
-              : "No se pudo contactar al launcher."),
+            current || messageOf(e, "errors.engine.contactLauncherFailed"),
         );
       }
     } finally {
@@ -131,7 +136,7 @@ function App() {
     inflight.current = true;
     revision.current += 1;
     setBusy(true);
-    setError("");
+    setError(null);
     try {
       const s = await request(action, payload);
       setState(s);
@@ -140,13 +145,11 @@ function App() {
         if (action === "bootstrap") setupRequested.current = false;
       }
       if (["settings", "new_installation"].includes(action) && !s.error)
-        setToast("Ajustes guardados");
+        setToast({ key: "settings.saved" });
       if (action === "new_installation" && !s.error) setPage("downloads");
     } catch (e) {
       if (action === "bootstrap") setupRequested.current = false;
-      setError(
-        e instanceof Error ? e.message : "No se pudo completar la operación.",
-      );
+      setError(messageOf(e, "errors.engine.operationFailed"));
     } finally {
       inflight.current = false;
       setBusy(false);
@@ -193,7 +196,7 @@ function App() {
   }, [state.connected]);
   useEffect(() => {
     if (toast) {
-      const id = setTimeout(() => setToast(""), 3500);
+      const id = setTimeout(() => setToast(null), 3500);
       return () => clearTimeout(id);
     }
   }, [toast]);
@@ -254,13 +257,13 @@ function App() {
     if (!state.job.error && state.fresh_destination) {
       setSetup(false);
       setPage("downloads");
-      setToast("Ubicación preparada. Inicia sesión para descargar el juego.");
+      setToast({ key: "install.locationPrepared" });
     }
   }, [state.job, state.fresh_destination]);
   const openCreator = (event: React.MouseEvent<HTMLAnchorElement>) => {
     event.preventDefault();
     void openCreatorProfile().catch(() =>
-      setError("No se pudo abrir el enlace en el navegador."),
+      setError({ key: "errors.browser.openFailed" }),
     );
   };
   const login = () => {
@@ -276,14 +279,14 @@ function App() {
     ["stop_game", "force_stop_game"].includes(state.job.kind);
   const version = state.version === null ? "—" : String(state.version);
   const status = restoring
-    ? t("Recuperando sesión…")
+    ? t("auth.restoringSession")
     : stopping
-      ? t("Cerrando juego")
+      ? t("library.closingGame")
       : running
-        ? t("Juego en ejecución")
+        ? t("library.gameRunning")
         : state.connected
-          ? t("Cuenta conectada")
-          : t("Sin conexión de cuenta");
+          ? t("account.connectedStatus")
+          : t("account.noAccountConnection");
   return (
     <div className="app">
       <aside className="sidebar" inert={modal || setup}>
@@ -303,11 +306,11 @@ function App() {
             ember<span className="brand-dot">.</span>
           </span>
         </a>
-        <div className="nav-label">{t("TU ESPACIO")}</div>
-        <nav aria-label={t("Navegación principal")}>
+        <div className="nav-label">{t("nav.yourSpace")}</div>
+        <nav aria-label={t("nav.mainLabel")}>
           {[
-            { id: "library", label: t("Biblioteca"), icon: LayoutGrid },
-            { id: "downloads", label: t("Actualizaciones"), icon: Download },
+            { id: "library", label: t("nav.library"), icon: LayoutGrid },
+            { id: "downloads", label: t("nav.updates"), icon: Download },
           ].map(({ id, label, icon: Icon }) => (
             <button
               key={id}
@@ -330,7 +333,7 @@ function App() {
         <div className="side-divider" />
         <div className="nav-label">
           {" "}
-          {t("JUEGOS")} <span>01</span>
+          {t("library.gamesHeading")} <span>01</span>
         </div>
         <button
           className={
@@ -354,7 +357,7 @@ function App() {
         </button>
         <div className="sidebar-bottom">
           <div className="launcher-note">
-            <Flame size={12} aria-hidden="true" /> {t("Launcher independiente")}
+            <Flame size={12} aria-hidden="true" /> {t("about.standalone")}
             <span>β</span>
           </div>
           <button
@@ -362,7 +365,7 @@ function App() {
             className={"nav-item " + (page === "settings" ? "active" : "")}
             onClick={() => setPage("settings")}
           >
-            <Settings size={18} /> {t("Ajustes")}{" "}
+            <Settings size={18} /> {t("nav.settings")}{" "}
           </button>
           <button
             className="profile"
@@ -374,12 +377,14 @@ function App() {
             </div>
             <div>
               <strong>
-                {state.connected ? t("Cuenta STOVE") : t("Conecta tu cuenta")}
+                {state.connected
+                  ? t("account.stoveAccount")
+                  : t("auth.connectAccount")}
               </strong>
               <small>
                 {state.connected
-                  ? t("Gestionar cuenta")
-                  : t("Accede para empezar a jugar")}
+                  ? t("account.manage")
+                  : t("account.signInToStart")}
               </small>
             </div>
             {state.connected ? (
@@ -393,14 +398,14 @@ function App() {
       <main inert={modal || setup}>
         <header>
           <div className="breadcrumb">
-            <span>{t("Tu espacio")}</span>
+            <span>{t("nav.yourSpaceTitle")}</span>
             <ChevronRight size={13} />
             <strong>
               {page === "library"
-                ? t("Biblioteca")
+                ? t("nav.library")
                 : page === "downloads"
-                  ? t("Actualizaciones")
-                  : t("Ajustes")}
+                  ? t("nav.updates")
+                  : t("nav.settings")}
             </strong>
           </div>
           <div className="header-right">
@@ -417,34 +422,32 @@ function App() {
             >
               <i />
               {restoring
-                ? t("Recuperando sesión…")
+                ? t("auth.restoringSession")
                 : state.connected
-                  ? t("Conectado")
-                  : t("Cuenta sin conectar")}
+                  ? t("account.connected")
+                  : t("account.notConnected")}
             </span>
           </div>
         </header>
         {state.account_warning && (
           <div className="session-notice" role="status">
-            <p>{localizeMessage(state.account_warning)}</p>
+            <p>{localize(state.account_warning)}</p>
           </div>
         )}
         {state.job?.kind === "restore_account" && state.job.error && (
           <div className="session-notice" role="status">
-            <p>{localizeMessage(state.job.error)}</p>
+            <p>{localize(state.job.error)}</p>
           </div>
         )}
         {state.reauth_required && (
           <div className="session-notice" role="status">
             <ScanLine size={20} />
             <div>
-              <strong>{t("Conecta de nuevo tu cuenta")}</strong>
+              <strong>{t("auth.reconnectTitle")}</strong>
               <p>
                 {running
-                  ? t(
-                      "Puedes cerrar la partida desde Ember. Después, vuelve a acceder mediante QR.",
-                    )
-                  : t("La sesión necesita un nuevo acceso mediante QR.")}
+                  ? t("auth.sessionCloseGameHint")
+                  : t("auth.sessionNeedsQr")}
               </p>
             </div>
             <button
@@ -453,7 +456,7 @@ function App() {
               onClick={login}
             >
               {" "}
-              {t("Conectar con QR")}{" "}
+              {t("auth.connectWithQr")}{" "}
             </button>
           </div>
         )}
@@ -465,12 +468,14 @@ function App() {
                   className="library-back"
                   onClick={() => setSelectedGame(null)}
                 >
-                  <ArrowLeft size={16} /> {t("Volver a Biblioteca")}
+                  <ArrowLeft size={16} /> {t("library.backToLibrary")}
                 </button>
               ) : (
-                <h1>{t("Biblioteca")}</h1>
+                <h1>{t("nav.library")}</h1>
               )}
-              <span className="library-filter">{t("1 juego disponible")}</span>
+              <span className="library-filter">
+                {t("library.oneGameAvailable")}
+              </span>
             </div>
             {selectedGame ? (
               <>
@@ -480,13 +485,13 @@ function App() {
                   <div className="hero-top">
                     <span className="genre">
                       {" "}
-                      {t("RPG ESTRATÉGICO")} <span>·</span> DECKBUILDING
+                      {t("library.genreBadge")} <span>·</span> DECKBUILDING
                     </span>
                     <span className="installed">
                       <Check size={12} />{" "}
                       {state.game_installed
-                        ? t("INSTALADO")
-                        : t("POR INSTALAR")}
+                        ? t("library.installedBadge")
+                        : t("library.toInstallBadge")}
                     </span>
                   </div>
                   <div className="hero-copy">
@@ -498,7 +503,7 @@ function App() {
                       <br />
                       NIGHTMARE
                     </h2>
-                    <p>{t("¡Acaba con toda desesperación!")}</p>
+                    <p>{t("library.tagline")}</p>
                     <div className="hero-actions">
                       <button
                         className="play primary"
@@ -527,26 +532,26 @@ function App() {
                           <Play size={18} fill="currentColor" />
                         )}
                         {stopping
-                          ? t("Cerrando…")
+                          ? t("common.closing")
                           : state.game_starting
-                            ? t("Iniciando…")
+                            ? t("library.starting")
                             : running
-                              ? t("Cerrar juego")
+                              ? t("library.closeGame")
                               : operation
-                                ? t("Preparando…")
+                                ? t("common.preparing")
                                 : state.phase === "loading"
-                                  ? t("Cargando…")
+                                  ? t("common.loading")
                                   : state.recovery_needed
-                                    ? t("Recuperar instalación")
+                                    ? t("updates.recoverInstall")
                                     : state.prepared
-                                      ? t("Revisar instalación")
+                                      ? t("library.reviewInstall")
                                       : state.updates?.update_available
-                                        ? t("Actualizar juego")
+                                        ? t("library.updateGame")
                                         : !state.game_installed
-                                          ? t("Instalar juego")
+                                          ? t("install.installGame")
                                           : state.connected
-                                            ? t("Jugar ahora")
-                                            : t("Iniciar sesión")}
+                                            ? t("library.playNow")
+                                            : t("auth.signIn")}
                         <ArrowUpRight size={18} />
                       </button>
                       {state.job?.result?.force_required === true &&
@@ -557,14 +562,14 @@ function App() {
                             onClick={() => void call("force_stop_game")}
                           >
                             {" "}
-                            {t("Forzar cierre")}{" "}
+                            {t("library.forceClose")}{" "}
                           </button>
                         )}
                       <button
                         className="hero-secondary"
                         onClick={() => setPage("downloads")}
-                        title={t("Ver actualizaciones")}
-                        aria-label={t("Ver actualizaciones")}
+                        title={t("library.viewUpdates")}
+                        aria-label={t("library.viewUpdates")}
                       >
                         <Download size={20} />
                       </button>
@@ -573,13 +578,13 @@ function App() {
                       <span className="live-dot" />
                       {running
                         ? state.native_game
-                          ? t("Juego en ejecución")
-                          : t("Juego en ejecución con Wine")
+                          ? t("library.gameRunning")
+                          : t("library.gameRunningWine")
                         : state.game_installed
-                          ? t("Disponible en tu biblioteca")
-                          : t("Instala el juego para empezar")}
-                      <span className="hero-foot-divider" /> {t("Versión")}{" "}
-                      {version}
+                          ? t("library.availableInLibrary")
+                          : t("library.installToStart")}
+                      <span className="hero-foot-divider" />{" "}
+                      {t("common.version")} {version}
                     </div>
                   </div>
                   <div className="hero-number">
@@ -589,40 +594,36 @@ function App() {
                 <div className="under-hero">
                   <div>
                     <ShieldCheck size={18} />
-                    <span>{t("Tu sesión, en tu equipo.")}</span>
+                    <span>{t("library.sessionYours")}</span>
                     <small>
                       {" "}
                       {state.remember_session
-                        ? t(
-                            "Recordar sesión utiliza el almacén seguro del sistema.",
-                          )
-                        : t(
-                            "Las credenciales se conservan solo en memoria.",
-                          )}{" "}
+                        ? t("settings.rememberSessionVault")
+                        : t("library.credentialsMemoryOnly")}{" "}
                     </small>
                   </div>
                   <button onClick={() => setPage("settings")}>
                     {" "}
-                    {t("Ver instalación")} <ArrowUpRight size={15} />
+                    {t("library.viewInstall")} <ArrowUpRight size={15} />
                   </button>
                 </div>
                 <NewsPanel game={selectedGame} />
                 <div className="section-heading">
                   <h3>
                     {running
-                      ? t("Tu partida")
+                      ? t("library.yourGame")
                       : state.game_installed
-                        ? t("Tu juego y tu cuenta")
-                        : t("Empieza tu primera partida")}
+                        ? t("library.gameAndAccount")
+                        : t("library.startFirstGame")}
                   </h3>
-                  <span>{t("ESTADO DEL LAUNCHER")}</span>
+                  <span>{t("library.launcherStatus")}</span>
                 </div>
                 <div className="status-grid">
                   <article>
                     <div className="tile-icon">
                       <Monitor size={19} />
                     </div>
-                    <span>{t("Entorno de juego")}</span>
+                    <span>{t("library.gameEnvironment")}</span>
                     <strong>
                       {state.native_game
                         ? "Windows"
@@ -632,19 +633,19 @@ function App() {
                     </strong>
                     <small>
                       {state.native_game
-                        ? t("El juego se ejecuta en Windows")
-                        : t("Wine es necesario para jugar")}
+                        ? t("library.runsOnWindows")
+                        : t("library.wineRequired")}
                     </small>
                   </article>
                   <article>
                     <div className="tile-icon">
                       <ShieldCheck size={19} />
                     </div>
-                    <span>{t("Cuenta STOVE")}</span>
+                    <span>{t("account.stoveAccount")}</span>
                     <strong>
                       {state.connected
-                        ? t("Sesión conectada")
-                        : t("Conexión pendiente")}
+                        ? t("account.sessionConnected")
+                        : t("account.connectionPending")}
                     </strong>
                     <button
                       onClick={
@@ -652,8 +653,8 @@ function App() {
                       }
                     >
                       {state.connected
-                        ? t("Gestionar cuenta")
-                        : t("Iniciar sesión con QR")}
+                        ? t("account.manage")
+                        : t("auth.signInWithQr")}
                       <ArrowUpRight size={13} />
                     </button>
                   </article>
@@ -661,11 +662,11 @@ function App() {
                     <div className="tile-icon">
                       <RefreshCw size={19} />
                     </div>
-                    <span>{t("Versión instalada")}</span>
+                    <span>{t("library.installedVersion")}</span>
                     <strong>
                       {state.game_installed
-                        ? t("Versión {version}", { version })
-                        : t("Sin instalar")}
+                        ? t("common.versionValue", { version })
+                        : t("library.notInstalled")}
                     </strong>
                     <button
                       disabled={operation}
@@ -675,8 +676,7 @@ function App() {
                       }}
                     >
                       {" "}
-                      {t("Comprobar actualizaciones")}{" "}
-                      <ArrowUpRight size={13} />
+                      {t("library.checkUpdates")} <ArrowUpRight size={13} />
                     </button>
                   </article>
                 </div>
@@ -684,7 +684,7 @@ function App() {
             ) : (
               <section
                 className="library-games"
-                aria-label={t("Juegos de tu biblioteca")}
+                aria-label={t("library.gamesAria")}
               >
                 {games.map((game) => (
                   <button
@@ -696,11 +696,11 @@ function App() {
                     <div>
                       <span>
                         {state.game_installed
-                          ? t("Instalado")
-                          : t("Disponible para instalar")}
+                          ? t("library.installed")
+                          : t("library.availableToInstall")}
                       </span>
                       <h2>{game.title}</h2>
-                      <p>{t("Jugar, gestionar instalación y ver noticias")}</p>
+                      <p>{t("library.cardDescription")}</p>
                       <ChevronRight size={20} />
                     </div>
                   </button>
@@ -712,10 +712,8 @@ function App() {
           <div className="content">
             <div className="page-heading">
               <div>
-                <div className="eyebrow">
-                  {t("MANTÉN TU BIBLIOTECA AL DÍA")}
-                </div>
-                <h1>{t("Actualizaciones")}</h1>
+                <div className="eyebrow">{t("updates.eyebrow")}</div>
+                <h1>{t("nav.updates")}</h1>
               </div>
               <button
                 className="outline"
@@ -725,7 +723,7 @@ function App() {
                 }
               >
                 <RefreshCw size={16} className={operation ? "spin" : ""} />{" "}
-                {t("Comprobar versión")}{" "}
+                {t("updates.checkVersion")}{" "}
               </button>
             </div>
             <section className="update-card">
@@ -735,23 +733,21 @@ function App() {
                 <h2>
                   {state.updates
                     ? state.fresh_destination
-                      ? t("Todo listo para preparar la instalación")
+                      ? t("updates.readyToPrepare")
                       : state.updates.update_available
-                        ? t("Hay una actualización disponible")
-                        : t("Estás al día")
+                        ? t("updates.updateAvailable")
+                        : t("updates.upToDate")
                     : state.fresh_destination
-                      ? t("Instala Chaos Zero Nightmare")
-                      : t("Comprueba la versión del juego")}
+                      ? t("install.title")
+                      : t("updates.checkGameVersion")}
                 </h2>
                 <p>
                   {state.updates
-                    ? t("Instalada {installed} · Publicada {published}", {
+                    ? t("updates.installedPublished", {
                         installed: version,
                         published: state.updates.published_version,
                       })
-                    : t(
-                        "Conecta tu cuenta para consultar la versión publicada en STOVE.",
-                      )}
+                    : t("updates.connectToCheckPublished")}
                 </p>
                 <div className="update-actions">
                   <button
@@ -763,19 +759,19 @@ function App() {
                   >
                     <Download size={16} />
                     {!state.connected
-                      ? t("Iniciar sesión para descargar")
+                      ? t("updates.signInToDownload")
                       : state.resumable_download
-                        ? t("Reanudar descarga")
+                        ? t("updates.resumeDownload")
                         : state.fresh_destination
-                          ? t("Descargar instalación")
-                          : t("Preparar archivos")}
+                          ? t("updates.downloadInstall")
+                          : t("updates.prepareFiles")}
                   </button>
                   <button
                     className="outline"
                     disabled={operation || !state.game_installed}
                     onClick={() => void call("verify")}
                   >
-                    <ShieldCheck size={16} /> {t("Verificar instalación")}{" "}
+                    <ShieldCheck size={16} /> {t("updates.verifyInstall")}{" "}
                   </button>
                 </div>
               </div>
@@ -785,10 +781,10 @@ function App() {
                 <div className="download-heading">
                   <h3>
                     {state.job.cancelling
-                      ? t("Cancelando descarga…")
+                      ? t("updates.cancelling")
                       : state.job.progress?.phase === "download"
-                        ? t("Descargando y verificando")
-                        : t("Preparando descarga…")}
+                        ? t("updates.downloadingVerifying")
+                        : t("updates.preparingDownload")}
                   </h3>
                   <button
                     className="outline"
@@ -796,13 +792,13 @@ function App() {
                     onClick={() => void call("cancel_download")}
                   >
                     {" "}
-                    {t("Cancelar")}{" "}
+                    {t("common.cancel")}{" "}
                   </button>
                 </div>
                 {state.job.progress && (
                   <>
                     <progress
-                      aria-label={t("Progreso de descarga")}
+                      aria-label={t("updates.progressLabel")}
                       value={state.job.progress.downloaded_bytes}
                       max={Math.max(1, state.job.progress.total_bytes)}
                     />
@@ -816,17 +812,17 @@ function App() {
                       </span>
                       <span>
                         {state.job.progress.eta_seconds != null
-                          ? t("≈ {minutes} min restantes", {
+                          ? t("updates.minutesRemaining", {
                               minutes: formatNumber(
                                 Math.ceil(state.job.progress.eta_seconds / 60),
                               ),
                             })
-                          : t("Calculando tiempo…")}
+                          : t("updates.progress.calculating")}
                       </span>
                     </div>
                     {state.job.progress.path && (
                       <p className="download-path">
-                        {t("Paquete {index} de {count} · {path}", {
+                        {t("updates.packageProgress", {
                           index: state.job.progress.package_index || 0,
                           count: state.job.progress.package_count || 0,
                           path: state.job.progress.path,
@@ -835,12 +831,7 @@ function App() {
                     )}
                   </>
                 )}
-                <small>
-                  {" "}
-                  {t(
-                    "Los archivos descargados se conservan para reanudar.",
-                  )}{" "}
-                </small>
+                <small> {t("updates.downloadedFilesKept")} </small>
               </section>
             )}
             {state.resumable_download &&
@@ -850,16 +841,11 @@ function App() {
                   <Download size={20} />
                   <div>
                     <strong>
-                      {t("Descarga pendiente · versión {version}", {
+                      {t("updates.pendingDownloadVersion", {
                         version: state.resumable_download.published_version,
                       })}
                     </strong>
-                    <p>
-                      {" "}
-                      {t(
-                        "Conecta tu cuenta y pulsa Reanudar descarga. Se comprobará la versión publicada y se reutilizarán los paquetes válidos.",
-                      )}{" "}
-                    </p>
+                    <p> {t("updates.resumeHint")} </p>
                   </div>
                 </div>
               )}
@@ -867,21 +853,18 @@ function App() {
               <section className="review-panel">
                 <h3>
                   {state.fresh_destination
-                    ? t("Revisar nueva instalación")
-                    : t("Revisar cambios antes de aplicar")}
+                    ? t("updates.reviewNewInstall")
+                    : t("updates.reviewBeforeApply")}
                 </h3>
                 <p>
                   {state.fresh_destination
-                    ? t(
-                        "Nueva instalación · versión {version} · {count} cambios",
-                        {
-                          version: state.prepared_summary.published_version,
-                          count: formatNumber(
-                            state.prepared_summary.change_count,
-                          ),
-                        },
-                      )
-                    : t("Versión {installed} → {published} · {count} cambios", {
+                    ? t("updates.newInstallSummary", {
+                        version: state.prepared_summary.published_version,
+                        count: formatNumber(
+                          state.prepared_summary.change_count,
+                        ),
+                      })
+                    : t("updates.versionChange", {
                         installed: state.prepared_summary.installed_version,
                         published: state.prepared_summary.published_version,
                         count: formatNumber(
@@ -892,7 +875,7 @@ function App() {
                 <ul>
                   {state.prepared_summary.changes.map((x) => (
                     <li key={x.path}>
-                      <span>{localizeMessage(x.action)}</span>
+                      <span>{labelFor("updates.action", x.action)}</span>
                       <code>{x.path}</code>
                     </li>
                   ))}
@@ -904,32 +887,23 @@ function App() {
                 >
                   <ShieldCheck size={16} />
                   {state.fresh_destination
-                    ? t("Instalar juego")
-                    : t("Aplicar cambios")}
+                    ? t("install.installGame")
+                    : t("updates.apply")}
                 </button>
-                {running && (
-                  <small>
-                    {t("Cierra el juego para aplicar la actualización.")}
-                  </small>
-                )}
+                {running && <small>{t("updates.closeGameToApply")}</small>}
               </section>
             )}
             {state.recovery_needed && (
               <section className="review-panel recovery">
-                <h3>{t("Una operación necesita recuperación")}</h3>
-                <p>
-                  {" "}
-                  {t(
-                    "Recupera el estado anterior o finaliza el registro antes de iniciar el juego.",
-                  )}{" "}
-                </p>
+                <h3>{t("updates.operationNeedsRecovery")}</h3>
+                <p> {t("updates.recoveryDescription")} </p>
                 <button
                   className="outline"
                   disabled={operation || running}
                   onClick={() => void call("recover_update")}
                 >
                   {" "}
-                  {t("Recuperar instalación")}{" "}
+                  {t("updates.recoverInstall")}{" "}
                 </button>
               </section>
             )}
@@ -946,76 +920,51 @@ function App() {
               <div>
                 <h3>
                   {state.job?.running
-                    ? t("Operación en curso…")
+                    ? t("updates.operationInProgress")
                     : state.job?.error
-                      ? t("La operación no se completó")
+                      ? t("updates.result.failed")
                       : state.job?.result?.cancelled === true
-                        ? t("Descarga cancelada")
+                        ? t("updates.downloadCancelled")
                         : state.prepared
-                          ? t("Archivos preparados y verificados")
+                          ? t("updates.result.prepared")
                           : state.job?.result
-                            ? t("Comprobación completada")
-                            : t("Preparación segura")}
+                            ? t("updates.checkCompleted")
+                            : t("updates.securePreparation")}
                 </h3>
                 <p>
-                  {localizeMessage(state.job?.error) ||
+                  {localize(state.job?.error) ||
                     (state.job?.result?.installed === true
-                      ? t(
-                          "Instalación publicada y verificada. Ya puedes iniciar el juego.",
-                        )
+                      ? t("updates.result.published")
                       : state.job?.result?.cancelled === true
-                        ? t(
-                            "Descarga cancelada. Puedes reanudarla; tus archivos del juego siguen intactos.",
-                          )
+                        ? t("updates.result.cancelledResumable")
                         : state.job?.result?.applied === true
-                          ? t(
-                              "Actualización aplicada y verificada. Se conservaron los respaldos.",
-                            )
+                          ? t("updates.result.applied")
                           : state.job?.result?.recovered === true
-                            ? t(
-                                "Instalación recuperada. Puedes volver a iniciar el juego.",
-                              )
+                            ? t("updates.result.recovered")
                             : state.job?.result?.matching !== undefined
-                              ? t(
-                                  "{matching} de {files} archivos coinciden con el manifiesto.",
-                                  {
-                                    matching: formatNumber(
-                                      Number(state.job.result.matching),
-                                    ),
-                                    files: formatNumber(
-                                      Number(state.job.result.files),
-                                    ),
-                                  },
-                                )
+                              ? t("updates.verifyResult", {
+                                  matching: formatNumber(
+                                    Number(state.job.result.matching),
+                                  ),
+                                  files: formatNumber(
+                                    Number(state.job.result.files),
+                                  ),
+                                })
                               : state.job?.result?.staged_packages !== undefined
-                                ? t(
-                                    "{count} paquetes preparados. La instalación no se ha modificado.",
-                                    {
-                                      count: formatNumber(
-                                        Number(
-                                          state.job.result.staged_packages,
-                                        ),
-                                      ),
-                                    },
-                                  )
-                                : t(
-                                    "Los archivos se descargan y verifican antes de modificar el juego.",
-                                  ))}
+                                ? t("updates.preparedPackages", {
+                                    count: formatNumber(
+                                      Number(state.job.result.staged_packages),
+                                    ),
+                                  })
+                                : t("updates.filesVerifiedBeforeModify"))}
                 </p>
               </div>
             </div>
             <div className="info-box">
               <ShieldCheck size={20} />
               <div>
-                <strong>
-                  {t("Actualización con respaldo y recuperación")}
-                </strong>
-                <p>
-                  {" "}
-                  {t(
-                    "Prepara los archivos, revisa los cambios y aplícalos con el juego cerrado. Ember conserva respaldos y puede recuperar una operación interrumpida.",
-                  )}{" "}
-                </p>
+                <strong>{t("updates.backupRecoveryTitle")}</strong>
+                <p> {t("updates.description")} </p>
               </div>
             </div>
           </div>
@@ -1023,23 +972,21 @@ function App() {
           <div className="content">
             <div className="page-heading">
               <div>
-                <div className="eyebrow">{t("A TU MANERA")}</div>
-                <h1>{t("Ajustes")}</h1>
+                <div className="eyebrow">{t("settings.eyebrow")}</div>
+                <h1>{t("nav.settings")}</h1>
               </div>
             </div>
             <section className="settings-card language-settings">
               <div className="settings-title">
                 <Monitor size={20} />
                 <div>
-                  <h3>{t("Idioma del launcher")}</h3>
-                  <p>
-                    {t(
-                      "Elige el idioma de la interfaz. Las noticias conservan su idioma original.",
-                    )}
-                  </p>
+                  <h3>{t("settings.launcherLanguage")}</h3>
+                  <p>{t("settings.languageDescription")}</p>
                 </div>
               </div>
-              <label htmlFor="launcher-language">{t("Idioma")}</label>
+              <label htmlFor="launcher-language">
+                {t("settings.language")}
+              </label>
               <select
                 id="launcher-language"
                 value={locale}
@@ -1059,23 +1006,19 @@ function App() {
               <div className="settings-title">
                 <ShieldCheck size={20} />
                 <div>
-                  <h3>{t("Cuenta y privacidad")}</h3>
+                  <h3>{t("settings.accountPrivacy")}</h3>
                   <p>
                     {state.connected
-                      ? t("Tu sesión está conectada a STOVE.")
-                      : t("Todavía no has conectado tu cuenta.")}
+                      ? t("settings.sessionConnected")
+                      : t("settings.accountNotConnected")}
                   </p>
                 </div>
               </div>
               <p>
                 {" "}
                 {state.remember_session
-                  ? t(
-                      "Solo el token de renovación se guarda en el almacén seguro del sistema. Nunca guardamos tu contraseña.",
-                    )
-                  : t(
-                      "La sesión se mantiene en memoria y se descarta al cerrar el launcher. No guardamos tu contraseña ni los tokens en disco.",
-                    )}{" "}
+                  ? t("settings.vaultTokenNotice")
+                  : t("settings.memoryOnlyNotice")}{" "}
               </p>
               <label className="remember-session">
                 <input
@@ -1091,13 +1034,9 @@ function App() {
                 <span className="remember-control" aria-hidden="true">
                   <Check size={12} strokeWidth={2.5} />
                 </span>
-                <span>{t("Recordar sesión en este equipo")}</span>
+                <span>{t("settings.rememberSession")}</span>
               </label>
-              <p>
-                {t(
-                  "Al volver a abrir Ember intentaremos recuperar tu sesión sin otro QR. Desconectar cuenta elimina la sesión guardada.",
-                )}
-              </p>
+              <p>{t("settings.rememberHint")}</p>
               <div className="session-actions">
                 {state.remember_session && !state.connected && (
                   <button
@@ -1107,7 +1046,7 @@ function App() {
                       void call("restore_session", { retry: true })
                     }
                   >
-                    {t("Recuperar sesión guardada")}
+                    {t("settings.restoreSavedSession")}
                   </button>
                 )}
                 <button
@@ -1121,32 +1060,27 @@ function App() {
                     <ScanLine size={16} />
                   )}{" "}
                   {state.connected
-                    ? t("Desconectar cuenta")
-                    : t("Iniciar sesión con QR")}
+                    ? t("settings.disconnect")
+                    : t("auth.signInWithQr")}
                 </button>
               </div>
             </section>
             {state.connected && (
               <section className="settings-card">
-                <h3>{t("Renovación de sesión")}</h3>
-                <p>
-                  {" "}
-                  {t(
-                    "Renueva la sesión en memoria sin cambiar de cuenta. Si STOVE exige otro acceso, Ember te pedirá un QR.",
-                  )}{" "}
-                </p>
+                <h3>{t("settings.sessionRenewalTitle")}</h3>
+                <p> {t("settings.renewDescription")} </p>
                 <button
                   className="outline"
                   disabled={operation}
                   onClick={() => void call("renew_session")}
                 >
-                  <RefreshCw size={16} /> {t("Renovar sesión")}{" "}
+                  <RefreshCw size={16} /> {t("settings.renewSession")}{" "}
                 </button>
                 {state.job?.result?.session_renewed === true && (
-                  <p role="status">{t("Sesión renovada correctamente.")}</p>
+                  <p role="status">{t("settings.renewed")}</p>
                 )}
                 {state.job?.kind === "renew_session" && state.job.error && (
-                  <p role="status">{localizeMessage(state.job.error)}</p>
+                  <p role="status">{localize(state.job.error)}</p>
                 )}
               </section>
             )}
@@ -1154,18 +1088,16 @@ function App() {
               <div className="settings-title">
                 <Folder size={20} />
                 <div>
-                  <h3>{t("Ubicación del juego")}</h3>
+                  <h3>{t("settings.gameLocation")}</h3>
                   <p>
                     {state.game_installed
-                      ? t("Tu instalación seleccionada.")
-                      : t(
-                          "Prepara una instalación o selecciona un juego existente.",
-                        )}
+                      ? t("settings.selectedInstallation")
+                      : t("settings.prepareOrSelectInstall")}
                   </p>
                 </div>
               </div>
               <code className="installation-path">
-                {state.game_directory || t("Todavía no has instalado el juego")}
+                {state.game_directory || t("settings.gameNotInstalled")}
               </code>
               <button
                 className="outline"
@@ -1173,8 +1105,8 @@ function App() {
                 onClick={() => setSetup(true)}
               >
                 {state.game_installed
-                  ? t("Instalar en otra ubicación")
-                  : t("Instalar juego")}
+                  ? t("install.installElsewhere")
+                  : t("install.installGame")}
               </button>
             </section>
             <details
@@ -1184,29 +1116,25 @@ function App() {
             >
               <summary>
                 {" "}
-                {t("Opciones avanzadas")}{" "}
-                <span>{t("Instalación existente, Wine y reparación")}</span>
+                {t("settings.advancedOptions")}{" "}
+                <span>{t("settings.advancedSummary")}</span>
               </summary>
               <section className="settings-card">
                 <div className="settings-title">
                   <HardDrive size={20} />
                   <div>
-                    <h3>{t("Preparar una instalación desde cero")}</h3>
+                    <h3>{t("settings.prepareFromScratch")}</h3>
                     <p>
                       {state.native_game
-                        ? t(
-                            "Prepara una biblioteca nueva sin necesitar el cliente STOVE.",
-                          )
-                        : t(
-                            "Crea un prefijo Wine nuevo sin necesitar el cliente STOVE.",
-                          )}
+                        ? t("settings.newLibraryDescription")
+                        : t("settings.newPrefixDescription")}
                     </p>
                   </div>
                 </div>
                 <label>
                   {state.native_game
-                    ? t("Carpeta de la nueva biblioteca")
-                    : t("Carpeta del nuevo prefijo Wine")}
+                    ? t("settings.newLibraryFolder")
+                    : t("settings.newPrefixFolder")}
                   <input
                     value={newPrefix}
                     onChange={(e) => setNewPrefix(e.target.value)}
@@ -1220,7 +1148,7 @@ function App() {
                 </label>
                 {!state.native_game && (
                   <label>
-                    {t("Ejecutable Wine")}
+                    {t("settings.wineExecutable")}
                     <input
                       value={runner}
                       onChange={(e) => setRunner(e.target.value)}
@@ -1235,15 +1163,9 @@ function App() {
                 />
                 <p>
                   {state.native_game
-                    ? t(
-                        "Ember prepara una carpeta nueva para el juego nativo de Windows.",
-                      )
-                    : t(
-                        "Wine debe estar instalado. Ember inicializa una carpeta nueva e instala WebView2 desde Microsoft sin modificar tus otros prefijos.",
-                      )}{" "}
-                  {t(
-                    "Después conecta tu cuenta por QR y descarga el juego.",
-                  )}{" "}
+                    ? t("settings.nativeNewFolderDescription")
+                    : t("settings.wineRequiredBootstrap")}{" "}
+                  {t("install.thenConnectAndDownload")}{" "}
                 </p>
                 <button
                   className="primary"
@@ -1260,21 +1182,17 @@ function App() {
                     <HardDrive size={16} />
                   )}
                   {state.native_game
-                    ? t("Preparar biblioteca y conexión")
-                    : t("Crear prefijo y preparar conexión")}
+                    ? t("settings.prepareLibraryAndConnect")
+                    : t("settings.createPrefixAndConnect")}
                 </button>
                 {state.job?.kind === "bootstrap" && (
                   <p role="status">
                     {state.job.running
-                      ? localizeMessage(state.job.detail) ||
-                        t(
-                          "Preparando la instalación. Puede tardar unos minutos…",
-                        )
-                      : localizeMessage(state.job.error) ||
+                      ? localize(state.job.detail) ||
+                        t("install.preparingInstall")
+                      : localize(state.job.error) ||
                         (state.job.result?.prefix_created
-                          ? t(
-                              "Instalación preparada. Conecta por QR y abre Actualizaciones para instalar el juego.",
-                            )
+                          ? t("install.preparedResult")
                           : "")}
                   </p>
                 )}
@@ -1283,23 +1201,14 @@ function App() {
                 <div className="settings-title">
                   <ShieldCheck size={20} />
                   <div>
-                    <h3>{t("Dependencias del juego")}</h3>
-                    <p>
-                      {t(
-                        "Prepara WebView2 para las ventanas del SDK del juego.",
-                      )}
-                    </p>
+                    <h3>{t("runtime.dependenciesTitle")}</h3>
+                    <p>{t("settings.webview2Description")}</p>
                   </div>
                 </div>
-                <p>
-                  {" "}
-                  {t(
-                    "Se usa el instalador oficial de Microsoft en el entorno seleccionado. Cierra el juego antes de continuar. El launcher de STOVE no es necesario.",
-                  )}{" "}
-                </p>
+                <p> {t("runtime.officialInstallerNote")} </p>
                 {!state.native_game && state.runtime_prefix && (
                   <p>
-                    {t("Prefijo seleccionado:")} {state.runtime_prefix}
+                    {t("settings.selectedPrefixLabel")} {state.runtime_prefix}
                   </p>
                 )}
                 <button
@@ -1313,24 +1222,21 @@ function App() {
                   ) : (
                     <ShieldCheck size={16} />
                   )}{" "}
-                  {t("Preparar dependencias")}{" "}
+                  {t("runtime.prepareDependencies")}{" "}
                 </button>
                 {state.job?.kind === "prepare_dependencies" && (
                   <p role="status">
                     {state.job.running
-                      ? localizeMessage(state.job.detail) ||
-                        t("Comprobando las dependencias…")
-                      : localizeMessage(state.job.error) ||
+                      ? localize(state.job.detail) ||
+                        t("runtime.checkingDependencies")
+                      : localize(state.job.error) ||
                         (state.job.result?.runtime_ready
-                          ? t(
-                              "Dependencias preparadas{runtime}. Puedes iniciar el juego.",
-                              {
-                                runtime: state.job.result.runtime_version
-                                  ? " · WebView2 " +
-                                    state.job.result.runtime_version
-                                  : "",
-                              },
-                            )
+                          ? t("runtime.prepared", {
+                              runtime: state.job.result.runtime_version
+                                ? " · WebView2 " +
+                                  state.job.result.runtime_version
+                                : "",
+                            })
                           : "")}
                   </p>
                 )}
@@ -1339,19 +1245,17 @@ function App() {
                 <div className="settings-title">
                   <Folder size={20} />
                   <div>
-                    <h3>{t("Instalación del juego")}</h3>
+                    <h3>{t("settings.gameInstallation")}</h3>
                     <p>
                       {state.native_game
-                        ? t("Selecciona la carpeta Smilegate de tu biblioteca.")
-                        : t(
-                            "Selecciona la carpeta Smilegate de tu prefijo Wine.",
-                          )}
+                        ? t("settings.selectLibraryFolder")
+                        : t("settings.selectPrefixFolder")}
                     </p>
                   </div>
                 </div>
                 {!state.native_game && (
                   <label>
-                    {t("Prefijo Wine")}
+                    {t("settings.winePrefix")}
                     <input
                       value={prefix}
                       onChange={(e) => {
@@ -1366,7 +1270,7 @@ function App() {
                 )}
                 <label>
                   {" "}
-                  {t("Carpeta Smilegate")}{" "}
+                  {t("settings.smilegateFolder")}{" "}
                   <input
                     value={root}
                     onChange={(e) => setRoot(e.target.value)}
@@ -1376,7 +1280,7 @@ function App() {
                 {!state.native_game && (
                   <label>
                     {" "}
-                    {t("Ejecutable Wine")}{" "}
+                    {t("settings.wineExecutable")}{" "}
                     <input
                       value={runner}
                       onChange={(e) => setRunner(e.target.value)}
@@ -1391,7 +1295,7 @@ function App() {
                 />
                 {!state.native_game && (
                   <label>
-                    {t("Variables de entorno")}
+                    {t("settings.envVariables")}
                     <textarea
                       value={env}
                       onChange={(e) => setEnv(e.target.value)}
@@ -1400,25 +1304,20 @@ function App() {
                       placeholder="__GLX_VENDOR_LIBRARY_NAME=mesa"
                     />
                     <small>
-                      {t("Una variable por línea, con el formato NOMBRE=valor.")}{" "}
-                      {t("Se aplican a todos los comandos de Wine de Ember.")}
+                      {t("settings.envOnePerLine")}{" "}
+                      {t("settings.envAppliesToAll")}
                     </small>
                   </label>
                 )}
                 <div className="settings-footer">
-                  <span>
-                    {" "}
-                    {t(
-                      "Desconecta la cuenta antes de cambiar estas rutas.",
-                    )}{" "}
-                  </span>
+                  <span> {t("errors.settings.disconnectBeforePaths")} </span>
                   <button
                     className="primary"
                     disabled={operation || state.connected || running}
                     onClick={() => void call("settings", { root, runner, env })}
                   >
                     {" "}
-                    {t("Guardar ajustes")}{" "}
+                    {t("settings.save")}{" "}
                   </button>
                 </div>
               </section>
@@ -1426,19 +1325,17 @@ function App() {
                 <div className="settings-title">
                   <Download size={20} />
                   <div>
-                    <h3>{t("Instalar en una carpeta nueva")}</h3>
+                    <h3>{t("install.installInNewFolder")}</h3>
                     <p>
                       {state.native_game
-                        ? t("Selecciona una carpeta nueva para la biblioteca.")
-                        : t(
-                            "Selecciona una carpeta dentro de drive_c de un prefijo Wine ya inicializado.",
-                          )}
+                        ? t("settings.selectNewLibraryFolder")
+                        : t("settings.selectFolderInPrefix")}
                     </p>
                   </div>
                 </div>
                 <label>
                   {" "}
-                  {t("Nueva carpeta Smilegate")}{" "}
+                  {t("install.newSmilegateFolder")}{" "}
                   <input
                     value={newRoot}
                     onChange={(e) => setNewRoot(e.target.value)}
@@ -1450,12 +1347,7 @@ function App() {
                     spellCheck={false}
                   />
                 </label>
-                <p>
-                  {" "}
-                  {t(
-                    "Ember descarga los archivos de arranque oficiales. El juego gestiona la descarga adicional de contenido. Se reutiliza tu perfil de conexión validado; la carpeta del juego no debe existir.",
-                  )}{" "}
-                </p>
+                <p> {t("settings.newInstallationDescription")} </p>
                 <button
                   className="primary"
                   disabled={operation || state.connected || running || !newRoot}
@@ -1464,7 +1356,7 @@ function App() {
                   }
                 >
                   {" "}
-                  {t("Seleccionar nuevo destino")}{" "}
+                  {t("install.selectNewDestination")}{" "}
                 </button>
               </section>
             </details>
@@ -1472,32 +1364,17 @@ function App() {
               <div className="settings-title">
                 <Trash2 size={20} />
                 <div>
-                  <h3>{t("Desinstalar el juego")}</h3>
-                  <p>
-                    {" "}
-                    {t(
-                      "Envía la instalación seleccionada a la papelera del sistema.",
-                    )}{" "}
-                  </p>
+                  <h3>{t("settings.uninstallTitle")}</h3>
+                  <p> {t("uninstall.description")} </p>
                 </div>
               </div>
-              <p>
-                {" "}
-                {t(
-                  "Se conservan la biblioteca y las demás instalaciones. Vacía la papelera para liberar el espacio ocupado.",
-                )}{" "}
-              </p>
+              <p> {t("uninstall.keepsLibrary")} </p>
               <code className="installation-path">
-                {state.game_directory || t("Sin instalación seleccionada")}
+                {state.game_directory || t("settings.noInstallSelected")}
               </code>
               {uninstallTarget && uninstallTarget === state.game_directory ? (
                 <div className="uninstall-review">
-                  <p>
-                    {" "}
-                    {t(
-                      "¿Enviar esta carpeta completa, incluidos los recursos descargados, a la papelera?",
-                    )}{" "}
-                  </p>
+                  <p> {t("uninstall.confirmQuestion")} </p>
                   <div className="uninstall-actions">
                     <button
                       className="outline"
@@ -1505,7 +1382,7 @@ function App() {
                       onClick={() => setUninstallTarget(null)}
                     >
                       {" "}
-                      {t("Cancelar")}{" "}
+                      {t("common.cancel")}{" "}
                     </button>
                     <button
                       className="outline danger"
@@ -1525,7 +1402,7 @@ function App() {
                         setUninstallTarget(null);
                       }}
                     >
-                      <Trash2 size={16} /> {t("Confirmar desinstalación")}{" "}
+                      <Trash2 size={16} /> {t("uninstall.confirm")}{" "}
                     </button>
                   </div>
                 </div>
@@ -1545,34 +1422,22 @@ function App() {
                     setUninstallTarget(state.game_directory || null)
                   }
                 >
-                  <Trash2 size={16} /> {t("Desinstalar juego")}{" "}
+                  <Trash2 size={16} /> {t("settings.uninstallGame")}{" "}
                 </button>
               )}
               {(running || state.connected) && (
-                <p>
-                  {" "}
-                  {t(
-                    "Cierra el juego y desconecta la cuenta antes de desinstalar.",
-                  )}{" "}
-                </p>
+                <p> {t("errors.uninstall.closeGameAndDisconnect")} </p>
               )}
               {(state.prepared || state.recovery_needed) && (
-                <p>
-                  {" "}
-                  {t(
-                    "Completa o recupera la actualización pendiente antes de desinstalar.",
-                  )}{" "}
-                </p>
+                <p> {t("errors.uninstall.finishPendingUpdate")} </p>
               )}
               {state.job?.kind === "uninstall" && (
                 <p role="status">
                   {state.job.running
-                    ? t("Enviando el juego a la papelera…")
-                    : localizeMessage(state.job.error) ||
+                    ? t("uninstall.sendingToTrash")
+                    : localize(state.job.error) ||
                       (state.job.result?.uninstalled
-                        ? t(
-                            "Juego desinstalado. Puedes recuperarlo desde la papelera o volver a instalarlo.",
-                          )
+                        ? t("uninstall.result.done")
                         : "")}
                 </p>
               )}
@@ -1584,23 +1449,18 @@ function App() {
                   Ember Launcher <span>{launcherVersion} · Beta</span>
                 </strong>
                 <p className="creator-credit">
-                  {t("Desarrollado por")}{" "}
+                  {t("about.developedBy")}{" "}
                   <a
                     href="https://github.com/iRyzor"
                     onClick={openCreator}
                     target="_blank"
                     rel="noopener noreferrer"
-                    aria-label={t("Perfil de GitHub de Ryzor")}
+                    aria-label={t("about.githubProfileLabel")}
                   >
                     Ryzor <ArrowUpRight size={12} aria-hidden="true" />
                   </a>
                 </p>
-                <p>
-                  {" "}
-                  {t(
-                    "Launcher independiente. No afiliado a STOVE ni a Smilegate.",
-                  )}{" "}
-                </p>
+                <p> {t("about.standaloneDisclaimer")} </p>
               </div>
             </div>
           </div>
@@ -1618,7 +1478,7 @@ function App() {
               onClick={openCreator}
               target="_blank"
               rel="noopener noreferrer"
-              aria-label={t("Perfil de GitHub de Ryzor")}
+              aria-label={t("about.githubProfileLabel")}
             >
               Ryzor <ArrowUpRight size={11} aria-hidden="true" />
             </a>
@@ -1631,13 +1491,13 @@ function App() {
           role={error ? "alert" : "status"}
         >
           {error ? <AlertCircle size={18} /> : <Check size={18} />}
-          <span>{localizeMessage(error || toast)}</span>
+          <span>{localize(error || toast)}</span>
           <button
             onClick={() => {
-              setError("");
-              setToast("");
+              setError(null);
+              setToast(null);
             }}
-            aria-label={t("Cerrar aviso")}
+            aria-label={t("toast.close")}
           >
             <X size={16} />
           </button>
@@ -1661,34 +1521,29 @@ function App() {
             <button
               className="modal-close"
               onClick={() => setSetup(false)}
-              aria-label={t("Cerrar instalación")}
+              aria-label={t("install.closeDialog")}
             >
               <X size={20} />
             </button>
             <span className="modal-icon">
               <Download size={26} />
             </span>
-            <h2 id="setup-title">{t("Instala Chaos Zero Nightmare")}</h2>
-            <p id="setup-description">
-              {" "}
-              {t(
-                "Ember prepara una ubicación para Chaos Zero Nightmare. Después podrás iniciar sesión con STOVE y descargarlo.",
-              )}{" "}
-            </p>
+            <h2 id="setup-title">{t("install.title")}</h2>
+            <p id="setup-description"> {t("install.setupDescription")} </p>
             <ol className="setup-steps">
-              <li>{t("Preparar ubicación")}</li>
-              <li>{t("Iniciar sesión con QR")}</li>
-              <li>{t("Descargar y jugar")}</li>
+              <li>{t("install.prepareLocation")}</li>
+              <li>{t("auth.signInWithQr")}</li>
+              <li>{t("install.downloadAndPlay")}</li>
             </ol>
             <div className="setup-location">
-              <strong>{t("Ubicación recomendada")}</strong>
-              <code>{newPrefix || t("Cargando ubicación…")}</code>
+              <strong>{t("install.recommendedLocation")}</strong>
+              <code>{newPrefix || t("install.loadingLocation")}</code>
             </div>
             <details className="setup-options">
-              <summary>{t("Cambiar ubicación")}</summary>
+              <summary>{t("install.changeLocation")}</summary>
               <label>
                 {" "}
-                {t("Carpeta nueva")}{" "}
+                {t("install.newFolder")}{" "}
                 <input
                   value={newPrefix}
                   onChange={(event) => setNewPrefix(event.target.value)}
@@ -1698,25 +1553,15 @@ function App() {
               </label>
             </details>
             {!state.native_game && (
-              <p className="setup-note">
-                {" "}
-                {t(
-                  "Necesitas Wine instalado. Ember prepara los componentes del juego en esta carpeta; puede tardar unos minutos.",
-                )}{" "}
-              </p>
+              <p className="setup-note"> {t("settings.wineRequiredHint")} </p>
             )}
             {state.connected && (
-              <p className="setup-note">
-                {" "}
-                {t(
-                  "Cierra tu sesión antes de preparar una nueva instalación. Puedes hacerlo en Ajustes.",
-                )}{" "}
-              </p>
+              <p className="setup-note"> {t("install.signOutFirst")} </p>
             )}
             {(error ||
               (state.job?.kind === "bootstrap" && state.job.error)) && (
               <p className="setup-error" role="alert">
-                {localizeMessage(error || state.job?.error)}
+                {localize(error || state.job?.error)}
               </p>
             )}
             <button
@@ -1735,13 +1580,12 @@ function App() {
                 <Download size={18} />
               )}
               {operation
-                ? t("Preparando ubicación…")
-                : t("Preparar instalación")}
+                ? t("install.preparingLocation")
+                : t("install.prepareInstall")}
             </button>
             {state.job?.kind === "bootstrap" && state.job.running && (
               <p role="status">
-                {localizeMessage(state.job.detail) ||
-                  t("Preparando los componentes del juego…")}
+                {localize(state.job.detail) || t("install.preparingComponents")}
               </p>
             )}
             <button
@@ -1754,7 +1598,7 @@ function App() {
               }}
             >
               {" "}
-              {t("Ya tengo el juego instalado")}{" "}
+              {t("install.alreadyInstalled")}{" "}
             </button>
           </section>
         </div>
@@ -1776,25 +1620,25 @@ function App() {
             <button
               className="modal-close"
               onClick={() => setModal(false)}
-              aria-label={t("Cerrar")}
+              aria-label={t("common.close")}
             >
               <X size={20} />
             </button>
             <span className="modal-icon">
               <ScanLine size={26} />
             </span>
-            <div className="eyebrow">{t("TU CUENTA STOVE")}</div>
-            <h2 id="login-title">{t("Inicia sesión con STOVE")}</h2>
+            <div className="eyebrow">{t("auth.eyebrow")}</div>
+            <h2 id="login-title">{t("auth.signInWithStove")}</h2>
             <p>
               {" "}
-              {t("Abre la app de STOVE, escanea el código")} <br />
-              {t("y confirma el inicio de sesión.")}{" "}
+              {t("auth.qr.scanInstructions")} <br />
+              {t("auth.qr.confirmLogin")}{" "}
             </p>
             <div className="qr-box">
               {state.image ? (
                 <img
                   src={"data:image/png;base64," + state.image}
-                  alt={t("Código QR para iniciar sesión en STOVE")}
+                  alt={t("auth.qr.imageAlt")}
                 />
               ) : busy ? (
                 <LoaderCircle size={35} className="spin" />
@@ -1804,11 +1648,11 @@ function App() {
             </div>
             <div className="qr-status" role="status">
               {state.phase === "qr_expired"
-                ? t("El código ha vencido")
-                : localizeMessage(error) ||
+                ? t("auth.qr.expiredTitle")
+                : localize(error) ||
                   (state.image
-                    ? t("Esperando confirmación en tu app…")
-                    : t("Generando tu código…"))}
+                    ? t("auth.qr.waitingConfirmation")
+                    : t("auth.qr.generating"))}
             </div>
             <label className="remember-session">
               <input
@@ -1824,18 +1668,17 @@ function App() {
               <span className="remember-control" aria-hidden="true">
                 <Check size={12} strokeWidth={2.5} />
               </span>
-              <span>{t("Recordar sesión en este equipo")}</span>
+              <span>{t("settings.rememberSession")}</span>
             </label>
             <button
               className="outline"
               disabled={busy}
               onClick={() => void call("login")}
             >
-              <RefreshCw size={15} /> {t("Generar otro código")}{" "}
+              <RefreshCw size={15} /> {t("auth.qr.generateAnother")}{" "}
             </button>
             <div className="modal-private">
-              <ShieldCheck size={14} />{" "}
-              {t("Tu sesión se conserva solo en este equipo.")}{" "}
+              <ShieldCheck size={14} /> {t("auth.sessionLocalOnly")}{" "}
             </div>
           </section>
         </div>

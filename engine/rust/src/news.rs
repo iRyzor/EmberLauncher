@@ -1,5 +1,5 @@
 //! Public editorial content. Independent worker/cache; never uses account sessions.
-use crate::{fs, install, require, Error, Result};
+use crate::{fs, install, msg, require, Error, Result};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -12,16 +12,16 @@ const TTL: Duration = Duration::from_secs(900);
 pub const GAME_KEY: &str = "chaos-zero-nightmare";
 const CHANNEL: u64 = 11034;
 const BOARDS: &[(u64, &str)] = &[
-    (142421, "Actualizaciones"),
-    (142488, "Incidencias"),
-    (139238, "Anuncios"),
-    (139239, "Notas del equipo"),
+    (142421, "updates"),
+    (142488, "incidents"),
+    (139238, "announcements"),
+    (139239, "teamNotes"),
 ];
 #[derive(Default)]
 struct Entry {
     value: Option<Value>,
     loading: bool,
-    error: Option<String>,
+    error: Option<Value>,
     attempted: Option<Instant>,
 }
 #[derive(Default)]
@@ -38,25 +38,22 @@ fn public_get(path: &str) -> Result<Value> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(12))
         .build()
-        .map_err(|_| Error::new("No se pudieron consultar las noticias."))?
+        .map_err(|_| Error::new("errors.news.queryFailed"))?
         .get(format!("https://api.onstove.com{path}"))
         .header("Accept", "application/json")
         .send()
-        .map_err(|_| Error::new("No se pudieron consultar las noticias."))?;
+        .map_err(|_| Error::new("errors.news.queryFailed"))?;
     require(
         response.status().is_success(),
-        "No se pudo consultar STOVE.",
+        "errors.news.stoveQueryFailed",
     )?;
     let mut bytes = Vec::new();
     response.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    require(
-        bytes.len() as u64 <= LIMIT,
-        "La publicación es demasiado grande.",
-    )?;
+    require(bytes.len() as u64 <= LIMIT, "errors.news.articleTooLarge")?;
     let envelope: Value = serde_json::from_slice(&bytes)?;
     require(
         envelope["code"].as_i64() == Some(0),
-        "STOVE no pudo devolver las noticias.",
+        "errors.news.stoveFailed",
     )?;
     Ok(envelope["value"].clone())
 }
@@ -92,10 +89,10 @@ fn number(v: &Value) -> Option<u64> {
     })
 }
 fn item(v: &Value) -> Result<Value> {
-    require(official(v), "Publicación no oficial o de otro juego.")?;
+    require(official(v), "errors.news.unofficialArticle")?;
     let id = number(&v["article_id"])
         .filter(|v| *v > 0 && *v <= 9_007_199_254_740_991)
-        .ok_or_else(|| Error::new("Publicación inválida."))?;
+        .ok_or_else(|| Error::new("errors.news.invalidArticle"))?;
     Ok(
         json!({"id":id,"title":bounded(v,"title",300),"summary":bounded(v,"summary",600),"category":BOARDS.iter().find(|(id,_)|v["board_seq"].as_u64()==Some(*id)).unwrap().1,"published_at":number(&v["create_datetime"]).filter(|v|*v<=253_402_300_799_999).unwrap_or(0),"updated_at":number(&v["update_datetime"]).unwrap_or(0),"image":image_url(v["media_thumbnail_url"].as_str().unwrap_or("")),"url":source(id)}),
     )
@@ -116,10 +113,7 @@ fn feed() -> Result<Value> {
             None => failures += 1,
         }
     }
-    require(
-        failures < BOARDS.len(),
-        "No se pudieron cargar las noticias. Puedes seguir jugando.",
-    )?;
+    require(failures < BOARDS.len(), "errors.news.loadFailedKeepPlaying")?;
     items.sort_by_key(|v| std::cmp::Reverse(v["published_at"].as_u64().unwrap_or(0)));
     items.dedup_by_key(|v| v["id"].as_u64());
     items.truncate(24);
@@ -132,13 +126,16 @@ fn article(id: u64) -> Result<Value> {
         "/cwms/v3.0/article?article_id={id}&translation_yn=N&request_id=CM"
     ))?;
     let mut result = item(&v)?;
-    require(result["id"].as_u64() == Some(id), "Publicación inesperada.")?;
+    require(
+        result["id"].as_u64() == Some(id),
+        "errors.news.unexpectedArticle",
+    )?;
     let content = v["content"]
         .as_str()
-        .ok_or_else(|| Error::new("Contenido no disponible."))?;
+        .ok_or_else(|| Error::new("errors.news.contentUnavailable"))?;
     require(
         content.len() <= 128 * 1024,
-        "La publicación es demasiado grande. Consulta el original en STOVE.",
+        "errors.news.articleTooLargeSeeOriginal",
     )?;
     result["content"] = json!(content);
     Ok(json!({"article":result,"fetched_at":crate::now()*1000.0}))
@@ -181,11 +178,11 @@ fn valid_cache(v: &Value, id: Option<u64>) -> bool {
 /// Returns immediately. Network operations run outside both engine and store locks.
 pub fn request(payload: &Value) -> Value {
     if payload["game_id"].as_str() != Some(GAME_KEY) {
-        return json!({"error":"Este juego no tiene noticias configuradas."});
+        return json!({"error":msg("errors.news.notConfigured")});
     }
     let id = payload["article_id"].as_u64();
     if !payload["article_id"].is_null() && id.is_none() {
-        return json!({"error":"Publicación inválida."});
+        return json!({"error":msg("errors.news.invalidArticle")});
     }
     let key = id
         .map(|v| format!("article-{v}"))
@@ -195,7 +192,7 @@ pub fn request(payload: &Value) -> Value {
         .clone();
     let mut state = match store.lock() {
         Ok(v) => v,
-        Err(_) => return json!({"error":"Noticias no disponibles."}),
+        Err(_) => return json!({"error":msg("errors.news.unavailable")}),
     };
     if let Some(id) = id {
         let known = state
@@ -205,7 +202,7 @@ pub fn request(payload: &Value) -> Value {
             .and_then(|v| v["items"].as_array())
             .is_some_and(|a| a.iter().any(|v| v["id"].as_u64() == Some(id)));
         if !known {
-            return json!({"error":"Selecciona una publicación del tablón."});
+            return json!({"error":msg("errors.news.selectArticle")});
         }
     }
     if !state.entries.contains_key(&key) && state.entries.len() >= 50 {
@@ -250,7 +247,7 @@ pub fn request(payload: &Value) -> Value {
                     feed()
                 }
             })
-            .unwrap_or_else(|_| Err(Error::new("No se pudieron cargar las noticias.")));
+            .unwrap_or_else(|_| Err(Error::new("errors.news.loadFailed")));
             if let Ok(value) = &result {
                 if let Some(parent) = path.parent() {
                     if fs::directory(parent, true).is_ok() {
@@ -263,11 +260,7 @@ pub fn request(payload: &Value) -> Value {
                     e.loading = false;
                     match result {
                         Ok(v) => e.value = Some(v),
-                        Err(_) => {
-                            e.error = Some(
-                                "No se pudo actualizar el contenido. Puedes seguir jugando.".into(),
-                            )
-                        }
+                        Err(_) => e.error = Some(msg("errors.news.refreshFailedKeepPlaying")),
                     }
                 }
             }
@@ -315,7 +308,10 @@ mod tests {
     }
     #[test]
     fn unknown_games_and_unlisted_articles_never_fetch() {
-        assert!(request(&json!({"game_id":"unknown"}))["error"].is_string());
-        assert!(request(&json!({"game_id":GAME_KEY,"article_id":999999999}))["error"].is_string());
+        assert!(request(&json!({"game_id":"unknown"}))["error"]["key"].is_string());
+        assert!(
+            request(&json!({"game_id":GAME_KEY,"article_id":999999999}))["error"]["key"]
+                .is_string()
+        );
     }
 }

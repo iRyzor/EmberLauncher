@@ -1,9 +1,31 @@
 import { invoke } from "@tauri-apps/api/core";
+// Engine messages are catalog keys plus parameters; the UI owns all wording.
+export type Message = { key: string; params?: Record<string, string | number> };
+export function isMessage(value: unknown): value is Message {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { key?: unknown }).key === "string"
+  );
+}
+// A failed engine call, already normalized to a catalog message.
+export class ApiError extends Error {
+  readonly info: Message;
+  constructor(info: Message) {
+    super(info.key);
+    this.info = info;
+  }
+}
+export function messageOf(error: unknown, fallback: string): Message {
+  if (error instanceof ApiError) return error.info;
+  if (isMessage(error)) return error;
+  return { key: fallback };
+}
 export type Snapshot = {
   remember_session?: boolean;
-  account_warning?: string | null;
+  account_warning?: Message | null;
   phase: string;
-  detail: string;
+  detail: Message;
   image?: string | null;
   connected: boolean;
   reauth_required?: boolean;
@@ -12,7 +34,7 @@ export type Snapshot = {
   job?: {
     kind: string;
     running: boolean;
-    detail?: string;
+    detail?: Message;
     cancelling?: boolean;
     progress?: {
       phase: string;
@@ -24,7 +46,7 @@ export type Snapshot = {
       package_count?: number;
       path?: string;
     };
-    error?: string;
+    error?: Message;
     result?: Record<string, unknown>;
   };
   prepared: boolean;
@@ -50,21 +72,26 @@ export type Snapshot = {
   env?: string;
   game_installed: boolean;
   fresh_destination?: boolean;
-  error?: string;
+  error?: Message;
 };
 async function rpc<T>(
   action: string,
   payload?: Record<string, unknown>,
 ): Promise<T> {
-  if ("__TAURI_INTERNALS__" in window)
-    return invoke("engine_request", { action, payload });
+  if ("__TAURI_INTERNALS__" in window) {
+    try {
+      return await invoke("engine_request", { action, payload });
+    } catch (error) {
+      throw new ApiError(messageOf(error, "errors.engine.contactFailed"));
+    }
+  }
   const result = await fetch("/api", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action, payload }),
   });
   if (!result.ok)
-    throw new Error("No se pudo contactar al motor del launcher.");
+    throw new ApiError({ key: "errors.engine.launcherContactFailed" });
   return result.json();
 }
 
@@ -94,7 +121,7 @@ export type NewsResponse = {
   } | null;
   loading: boolean;
   cached: boolean;
-  error?: string | null;
+  error?: Message | null;
 };
 export function newsRequest(
   gameId: string,
@@ -113,7 +140,7 @@ export async function openNewsOriginal(url: string) {
       url,
     )
   )
-    throw new Error("Enlace no permitido");
+    throw new ApiError({ key: "errors.news.linkNotAllowed" });
   if ("__TAURI_INTERNALS__" in window) return invoke("open_news_link", { url });
   window.open(url, "_blank", "noopener,noreferrer");
 }

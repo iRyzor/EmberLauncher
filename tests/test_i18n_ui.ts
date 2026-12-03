@@ -80,15 +80,16 @@ test("live language switching preserves game controls, errors and news filter id
       `
       export const actions=[];
       export const payloads=[];
-      let snapshot={phase:'ready',detail:'Cuenta conectada. Todo listo para jugar.',connected:true,version:55,prepared:false,root:'/library/Smilegate',runner:'wine',game_installed:true,game_running:true,error:'Hay otra operación en curso.'};
+      let snapshot={phase:'ready',detail:{key:'state.accountConnected'},connected:true,version:55,prepared:false,root:'/library/Smilegate',runner:'wine',game_installed:true,game_running:true,error:{key:'errors.engine.operationInProgress'}};
       export function setSnapshot(value) {snapshot=value;}
+      export function messageOf(error,fallback) {return error&&typeof error.key==='string'?error:{key:fallback};}
       export async function request(action,payload) {
         actions.push(action);payloads.push({action,payload});
         if(action==='account_settings')snapshot={...snapshot,...payload};
         if(action==='login')snapshot={...snapshot,phase:'qr_pending',image:'data:image/png;base64,iVBORw0KGgo='};
         return snapshot;
       }
-      export async function newsRequest() {actions.push('news');return {loading:false,cached:false,news:{items:[{id:1,title:'Original English announcement',summary:'Original English content',category:'Anuncios',published_at:1700000000000,image:null,url:'https://page.onstove.com/chaoszeronightmare/en/view/1'},{id:2,title:'Original English update',summary:'Content',category:'Actualizaciones',published_at:1700000001000,image:null,url:'https://page.onstove.com/chaoszeronightmare/en/view/2'}],fetched_at:1700000002000}};}
+      export async function newsRequest() {actions.push('news');return {loading:false,cached:false,news:{items:[{id:1,title:'Original English announcement',summary:'Original English content',category:'announcements',published_at:1700000000000,image:null,url:'https://page.onstove.com/chaoszeronightmare/en/view/1'},{id:2,title:'Original English update',summary:'Content',category:'updates',published_at:1700000001000,image:null,url:'https://page.onstove.com/chaoszeronightmare/en/view/2'}],fetched_at:1700000002000}};}
       export async function openCreatorProfile() {throw Error('External navigation is disabled in tests');}
       export async function openNewsOriginal() {throw Error('External navigation is disabled in tests');}
     `,
@@ -170,7 +171,7 @@ test("live language switching preserves game controls, errors and news filter id
     );
     setSnapshot({
       phase: "signed_out",
-      detail: "Conecta tu cuenta para jugar.",
+      detail: { key: "auth.connectToPlay" },
       connected: false,
       version: 55,
       prepared: false,
@@ -225,7 +226,7 @@ test("live language switching preserves game controls, errors and news filter id
     // Region detection belongs to the engine and never introduces a country selector.
     setSnapshot({
       phase: "signed_out",
-      detail: "Conecta tu cuenta para jugar.",
+      detail: { key: "auth.connectToPlay" },
       connected: false,
       version: 55,
       prepared: false,

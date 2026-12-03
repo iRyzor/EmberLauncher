@@ -104,23 +104,41 @@ fn envelope(raw: &[u8]) -> Value {
     } else if result["code"].as_i64() != Some(0) {
         let code = result["code"].as_i64();
         let mut output = json!({"error":"rejected","code":code});
-        // Maintenance windows are user-facing notices the launcher must show.
-        if code == Some(503100) {
+        // Only whitelisted, structured notice fields leave this function; the
+        // server `message` and every other field are never forwarded.
+        let notice = |names: &[&str]| -> Option<Value> {
             let mut source = result["data"].clone();
             if !source.is_object() {
                 source = result["value"]["data"].clone();
             }
-            if source.is_object() {
-                let mut window = json!({});
-                for name in ["type", "title", "content", "startDt", "endDt"] {
-                    let value = source[name].clone();
-                    if value.is_string() || value.is_i64() || value.is_u64() {
-                        window[name] = value;
-                    }
+            if !source.is_object() {
+                source = result["value"].clone();
+            }
+            if !source.is_object() {
+                return None;
+            }
+            let mut window = json!({});
+            for name in names {
+                let value = source[*name].clone();
+                if value.is_string() || value.is_i64() || value.is_u64() {
+                    window[*name] = value;
                 }
-                if window.as_object().is_some_and(|o| !o.is_empty()) {
-                    output["maintenance"] = window;
-                }
+            }
+            window
+                .as_object()
+                .is_some_and(|o| !o.is_empty())
+                .then_some(window)
+        };
+        if code == Some(503100) {
+            // Maintenance windows are user-facing notices the launcher must show.
+            if let Some(window) = notice(&[
+                "type", "title", "content", "startDt", "endDt", "start_dt", "end_dt",
+            ]) {
+                output["maintenance"] = window;
+            }
+        } else if matches!(code, Some(403101 | 403201 | 403202)) {
+            if let Some(sanction) = notice(&["end_dt"]) {
+                output["sanction"] = sanction;
             }
         }
         output
@@ -320,6 +338,22 @@ mod tests {
                 assert!(!result.to_string().contains("SECRET"));
             }
         }
+    }
+    #[test]
+    fn maintenance_and_sanction_windows_accept_snake_case_and_forward_only_end() {
+        let result = envelope(
+            br#"{"code":503100,"message":"SECRET","value":{"data":{"start_dt":1,"end_dt":2,"token":"SECRET"}}}"#,
+        );
+        assert_eq!(result["maintenance"]["end_dt"], 2);
+        assert!(!result.to_string().contains("SECRET"));
+        let result = envelope(
+            br#"{"code":403201,"message":"SECRET","value":{"end_dt":"2030-01-02 03:04:05","block_reason_comment":"SECRET","start_dt":1}}"#,
+        );
+        assert_eq!(result["sanction"], json!({"end_dt":"2030-01-02 03:04:05"}));
+        assert!(!result.to_string().contains("SECRET"));
+        let result = envelope(br#"{"code":403101,"value":{"end_dt":1893553445000}}"#);
+        assert_eq!(result["sanction"]["end_dt"], 1893553445000_i64);
+        assert!(envelope(br#"{"code":403202,"message":"SECRET"}"#)["sanction"].is_null());
     }
     #[test]
     fn errors_never_forward_remote_details() {

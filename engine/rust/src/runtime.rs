@@ -217,7 +217,7 @@ pub fn run(command: &mut Command, seconds: u64) -> Result<ExitStatus> {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(Error::new("La operación superó el tiempo permitido."));
+            return Err(Error::new("errors.runtime.operationTimeout"));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -318,10 +318,7 @@ pub fn require_runtime(i: &Installation, runner: &str, helper: &Path) -> Result<
     } else {
         files(i)
     };
-    require(
-        ready,
-        "No se detecta WebView2 para el juego. Abre Ajustes → Preparar dependencias y vuelve a intentarlo.",
-    )
+    require(ready, "errors.runtime.webview2NotDetected")
 }
 fn allowed(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
@@ -358,7 +355,7 @@ fn installer(progress: &mut impl FnMut(Value)) -> Result<PathBuf> {
         if let Ok(m) = std::fs::symlink_metadata(p) {
             require(
                 !m.file_type().is_symlink(),
-                "La caché de dependencias contiene un enlace inesperado.",
+                "errors.runtime.dependencyCacheLink",
             )?;
         }
     }
@@ -372,17 +369,17 @@ fn installer(progress: &mut impl FnMut(Value)) -> Result<PathBuf> {
             }
         }))
         .build()
-        .map_err(|_| Error::new("No se pudo descargar WebView2."))?;
+        .map_err(|_| Error::new("errors.runtime.webview2DownloadFailed"))?;
     let mut response = client
         .get(URL)
         .send()
-        .map_err(|_| Error::new("No se pudo descargar WebView2 desde Microsoft."))?;
+        .map_err(|_| Error::new("errors.runtime.webview2DownloadFromMicrosoftFailed"))?;
     require(
         response.status().is_success() && allowed(response.url()),
-        "Microsoft devolvió una dirección inesperada.",
+        "errors.runtime.unexpectedMicrosoftAddress",
     )?;
     let total = response.content_length().unwrap_or(0);
-    require(total <= MAX, "El instalador supera el tamaño permitido.")?;
+    require(total <= MAX, "errors.runtime.installerTooLarge")?;
     let name = format!(".webview2-{}", uuid::Uuid::new_v4().simple());
     let mut output = fs::open(&dir, &name, true, true)?;
     let mut count = 0;
@@ -396,11 +393,11 @@ fn installer(progress: &mut impl FnMut(Value)) -> Result<PathBuf> {
             if count == 0 {
                 require(
                     buffer[..n].starts_with(b"MZ"),
-                    "Microsoft no devolvió un instalador válido.",
+                    "errors.runtime.invalidInstaller",
                 )?;
             }
             count += n as u64;
-            require(count <= MAX, "El instalador supera el tamaño permitido.")?;
+            require(count <= MAX, "errors.runtime.installerTooLarge")?;
             output.write_all(&buffer[..n])?;
             progress(
                 json!({"phase":"runtime_download","downloaded_bytes":count,"total_bytes":total}),
@@ -408,7 +405,7 @@ fn installer(progress: &mut impl FnMut(Value)) -> Result<PathBuf> {
         }
         require(
             count > 1024 * 1024 && (total == 0 || count == total),
-            "La descarga del runtime quedó incompleta.",
+            "errors.runtime.runtimeDownloadIncomplete",
         )?;
         output.sync_all()?;
         drop(output);
@@ -466,7 +463,7 @@ pub fn prepare(
             c.args(["add", key, "/v", name, "/t", kind, "/d", value, "/f"]);
             require(
                 run(&mut c, 30)?.success(),
-                "No se pudo preparar la compatibilidad de WebView2.",
+                "errors.runtime.webview2CompatFailed",
             )?;
         }
     }
@@ -477,7 +474,7 @@ pub fn prepare(
     };
     require(
         if has_sdk { version.is_some() } else { files(i) },
-        "WebView2 aún no se detecta. Reintenta Preparar dependencias.",
+        "errors.runtime.webview2StillMissing",
     )?;
     Ok(
         json!({"runtime_ready":true,"runtime_installed":!ready,"runtime_version":version,"installer_timed_out":timed_out}),

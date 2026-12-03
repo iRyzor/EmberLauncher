@@ -21,7 +21,7 @@ impl Region {
     pub fn gds(&self) -> Result<Value> {
         require(
             COUNTRIES.split_whitespace().any(|c| c == self.country),
-            "No se pudo determinar el país del sistema. Revisa la configuración regional o la zona horaria del sistema.",
+            "errors.region.countryUnknown",
         )?;
         // Offline transport tests use a fixed clock context; Wine does not implement
         // Windows.Globalization.Calendar used by the native timezone provider.
@@ -30,7 +30,7 @@ impl Region {
         #[cfg(not(test))]
         let (timezone, offset) = (
             iana_time_zone::get_timezone()
-                .map_err(|_| Error::new("No se pudo determinar la zona horaria del sistema."))?,
+                .map_err(|_| Error::new("errors.region.timezoneUnknown"))?,
             chrono::Local::now().offset().local_minus_utc() / 60,
         );
         Ok(
