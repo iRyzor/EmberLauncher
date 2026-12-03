@@ -1243,7 +1243,10 @@ fn two_games_on_one_root_report_installed_and_fresh() {
     assert_eq!(b["version"], serde_json::Value::Null);
     assert_eq!(
         b["game_directory"].as_str().unwrap(),
-        f.i.root.join("Games/SyntheticGame").to_string_lossy()
+        f.i.root
+            .join("Games")
+            .join("SyntheticGame")
+            .to_string_lossy()
     );
     // Per-game fields no longer live at the top level.
     for key in [
@@ -1393,6 +1396,14 @@ fn stopping_a_game_does_not_need_the_job_slot() {
     *install::TEST_LOCATION.lock().unwrap() = None;
 }
 
+/// Canonical path without the Windows verbatim prefix, as the engine stores it.
+fn plain(path: &std::path::Path) -> String {
+    let path = path.canonicalize().unwrap().to_string_lossy().into_owned();
+    path.strip_prefix(r"\\?\")
+        .map(str::to_owned)
+        .unwrap_or(path)
+}
+
 #[test]
 fn choosing_an_installation_keeps_the_account_session() {
     let (f, shared) = two_games();
@@ -1408,17 +1419,11 @@ fn choosing_an_installation_keeps_the_account_session() {
     );
     assert!(state["error"].is_null(), "{state}");
     assert_eq!(state["connected"], true);
-    assert_eq!(
-        state["root"].as_str().unwrap(),
-        other.canonicalize().unwrap().to_string_lossy()
-    );
+    assert_eq!(state["root"].as_str().unwrap(), plain(&other));
     assert!(shared.lock().unwrap().session.is_some());
     assert_eq!(state["games"][gid()]["fresh_destination"], true);
     assert_eq!(state["games"][bid()]["fresh_destination"], true);
-    assert_eq!(
-        install::settings()["root"].as_str().unwrap(),
-        other.canonicalize().unwrap().to_string_lossy()
-    );
+    assert_eq!(install::settings()["root"].as_str().unwrap(), plain(&other));
     let state = engine::Engine::dispatch(
         &shared,
         "settings",
