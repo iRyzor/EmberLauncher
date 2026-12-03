@@ -26,12 +26,16 @@ impl Drop for Engine {
         let _ = self.child.wait();
     }
 }
+/// Rejections reach the UI as `{"key","params"}` catalog messages, never prose.
+fn fail(key: &str) -> Value {
+    json!({"key":key,"params":{}})
+}
 #[tauri::command]
 async fn engine_request(
     state: State<'_, Mutex<Engine>>,
     action: String,
     payload: Option<Value>,
-) -> Result<Value, String> {
+) -> Result<Value, Value> {
     const ACTIONS: &[&str] = &[
         "state",
         "news",
@@ -57,36 +61,43 @@ async fn engine_request(
         "prepare_dependencies",
     ];
     if !ACTIONS.contains(&action.as_str()) {
-        return Err("Operación no disponible".into());
+        return Err(fail("errors.engine.operationUnavailable"));
     }
-    let mut engine = state.lock().map_err(|_| "Motor no disponible")?;
+    let mut engine = state
+        .lock()
+        .map_err(|_| fail("errors.engine.unavailable"))?;
     let request = json!({"action":action,"payload":payload});
-    writeln!(engine.input, "{}", request).map_err(|_| "No se pudo contactar al motor")?;
-    engine.input.flush().map_err(|_| "Motor no disponible")?;
+    writeln!(engine.input, "{}", request).map_err(|_| fail("errors.engine.contactFailed"))?;
+    engine
+        .input
+        .flush()
+        .map_err(|_| fail("errors.engine.unavailable"))?;
     let mut response = String::new();
     engine
         .output
         .read_line(&mut response)
-        .map_err(|_| "Respuesta no disponible")?;
+        .map_err(|_| fail("errors.engine.responseUnavailable"))?;
     if response.len() > 1048576 {
-        return Err("Respuesta demasiado grande".into());
+        return Err(fail("errors.engine.responseTooLarge"));
     }
-    serde_json::from_str(&response).map_err(|_| "Respuesta inválida".into())
+    serde_json::from_str(&response).map_err(|_| fail("errors.engine.invalidResponse"))
 }
 #[tauri::command]
-fn open_news_link(url: String) -> Result<(), String> {
+fn open_news_link(url: String) -> Result<(), Value> {
     let prefix = "https://page.onstove.com/chaoszeronightmare/en/view/";
-    let id = url.strip_prefix(prefix).ok_or("Enlace no permitido")?;
+    let id = url
+        .strip_prefix(prefix)
+        .ok_or_else(|| fail("errors.news.linkNotAllowed"))?;
     if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("Enlace no permitido".into());
+        return Err(fail("errors.news.linkNotAllowed"));
     }
     open_external(&url)
 }
 #[tauri::command]
-fn open_creator_profile() -> Result<(), String> {
+fn open_creator_profile() -> Result<(), Value> {
     open_external("https://github.com/iRyzor")
 }
-fn open_external(url: &str) -> Result<(), String> {
+fn open_external(url: &str) -> Result<(), Value> {
     #[cfg(target_os = "linux")]
     let result = Command::new("xdg-open").arg(&url).spawn();
     #[cfg(target_os = "macos")]
@@ -98,7 +109,7 @@ fn open_external(url: &str) -> Result<(), String> {
         .spawn();
     result
         .map(|_| ())
-        .map_err(|_| "No se pudo abrir el enlace en el navegador.".into())
+        .map_err(|_| fail("errors.browser.openFailed"))
 }
 fn main() {
     // XWayland is the verified backend on this machine. Explicit user choices win.
@@ -169,5 +180,5 @@ fn main() {
             open_creator_profile
         ])
         .run(tauri::generate_context!())
-        .expect("No se pudo abrir Ember Launcher");
+        .expect("failed to run Ember Launcher");
 }

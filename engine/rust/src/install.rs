@@ -18,7 +18,7 @@ impl Installation {
         let prefix = root
             .ancestors()
             .find(|p| p.join("drive_c").is_dir())
-            .ok_or_else(|| Error::new("La instalación debe estar dentro de un prefijo Wine."))?
+            .ok_or_else(|| Error::new("errors.install.mustBeInWinePrefix"))?
             .to_owned();
         Ok(Self { root, prefix })
     }
@@ -38,10 +38,7 @@ impl Installation {
                 found.push(p);
             }
         }
-        require(
-            found.len() == 1,
-            "No se encontró el loader del juego de forma única.",
-        )?;
+        require(found.len() == 1, "errors.protocol.loaderNotUnique")?;
         Ok(found.remove(0))
     }
     pub fn windows(&self, path: &Path) -> Result<String> {
@@ -51,7 +48,7 @@ impl Installation {
         }
         let relative = path
             .strip_prefix(self.prefix.join("drive_c"))
-            .map_err(|_| Error::new("La ruta debe estar dentro de drive_c."))?;
+            .map_err(|_| Error::new("errors.install.pathOutsideDriveC"))?;
         Ok(format!(
             "C:\\{}",
             relative.to_string_lossy().replace('/', "\\")
@@ -62,16 +59,16 @@ impl Installation {
         if !cfg!(windows) {
             require(
                 result.root.starts_with(result.prefix.join("drive_c")),
-                "Selecciona una carpeta dentro de drive_c.",
+                "errors.install.selectFolderInDriveC",
             )?;
             require(
                 result.prefix.join("system.reg").is_file(),
-                "Selecciona un prefijo Wine ya inicializado.",
+                "errors.install.selectInitializedPrefix",
             )?;
         }
         require(
             std::fs::symlink_metadata(result.game()).is_err(),
-            "Ya existe una carpeta del juego en ese destino. Selecciona una nueva.",
+            "errors.install.gameFolderExists",
         )?;
         Ok(result)
     }
@@ -141,20 +138,17 @@ pub fn parse_env(text: &str) -> Result<Vec<(String, String)>> {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
     {
-        let (key, value) = line.split_once('=').ok_or_else(|| {
-            Error::new("Cada variable de entorno debe tener el formato NOMBRE=valor.")
-        })?;
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| Error::new("errors.install.invalidEnvVarFormat"))?;
         let key = key.trim();
         require(
             !key.is_empty()
                 && !key.starts_with(|c: char| c.is_ascii_digit())
                 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-            "Nombre de variable de entorno no válido.",
+            "errors.install.invalidEnvVarName",
         )?;
-        require(
-            key != "WINEPREFIX",
-            "WINEPREFIX lo gestiona Ember; cambia el prefijo en Ajustes.",
-        )?;
+        require(key != "WINEPREFIX", "errors.install.wineprefixManaged")?;
         vars.push((key.into(), value.trim().into()));
     }
     Ok(vars)
@@ -183,13 +177,13 @@ pub fn create_prefix(path: &Path, runner: &str) -> Result<Installation> {
         prefix.parent().is_some()
             && Some(prefix.as_path())
                 != directories::BaseDirs::new().as_ref().map(|d| d.home_dir()),
-        "Selecciona una carpeta nueva para el prefijo.",
+        "errors.install.selectNewPrefixFolder",
     )?;
     let marker = prefix.join(".ember-prefix.json");
     if prefix.exists() {
         require(
             fs::json(&marker)?["owner"] == "ember-launcher",
-            "El destino no pertenece a un prefijo creado por Ember.",
+            "errors.install.targetNotEmberPrefix",
         )?;
     } else {
         fs::directory(&prefix, true)?;
@@ -208,7 +202,7 @@ pub fn create_prefix(path: &Path, runner: &str) -> Result<Installation> {
             .env("WINEDLLOVERRIDES", "mscoree,mshtml=");
         require(
             crate::runtime::run(&mut command, 120)?.success(),
-            "Wine no pudo completar el prefijo. Puedes reintentar en el destino de Ember.",
+            "errors.install.winePrefixFailedRetry",
         )?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !prefix.join("system.reg").is_file() && std::time::Instant::now() < deadline {
@@ -217,7 +211,7 @@ pub fn create_prefix(path: &Path, runner: &str) -> Result<Installation> {
     }
     require(
         prefix.join("system.reg").is_file() && prefix.join("drive_c/windows").is_dir(),
-        "Wine no completó el prefijo.",
+        "errors.install.winePrefixIncomplete",
     )?;
     Installation::fresh(&prefix.join("drive_c/Smilegate"))
 }

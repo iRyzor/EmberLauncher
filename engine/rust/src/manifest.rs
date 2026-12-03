@@ -8,10 +8,10 @@ pub const CDN: &str = "chaoszero-dl.game.onstove.com";
 pub fn url(raw: &str, version: u64) -> Result<String> {
     require(
         raw.len() <= 8192 && !raw.contains('\\') && !raw.chars().any(|c| c <= ' ' || c == '\x7f'),
-        "STOVE no devolvió un manifiesto de versión válido.",
+        "errors.stove.invalidVersionManifest",
     )?;
     let mut u = reqwest::Url::parse(raw)
-        .map_err(|_| Error::new("STOVE devolvió una dirección de manifiesto inesperada."))?;
+        .map_err(|_| Error::new("errors.stove.unexpectedManifestAddress"))?;
     require(
         matches!(u.scheme(), "http" | "https")
             && u.host_str() == Some(CDN)
@@ -20,10 +20,10 @@ pub fn url(raw: &str, version: u64) -> Result<String> {
             && u.fragment().is_none()
             && u.port_or_known_default() == Some(if u.scheme() == "https" { 443 } else { 80 })
             && u.path() == format!("/game/dpms_{GAME}/{GAME}_{version}.json"),
-        "STOVE devolvió una dirección de manifiesto inesperada.",
+        "errors.stove.unexpectedManifestAddress",
     )?;
     u.set_scheme("https")
-        .map_err(|_| Error::new("Manifiesto inválido"))?;
+        .map_err(|_| Error::new("errors.manifest.invalid"))?;
     Ok(u.to_string())
 }
 pub fn default_url(version: u64) -> String {
@@ -35,18 +35,18 @@ pub fn fetch(version: u64, location: Option<&str>) -> Result<Vec<u8>> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|_| Error::new("No se pudo descargar el manifiesto."))?;
+        .map_err(|_| Error::new("errors.manifest.downloadFailed"))?;
     let response = client
         .get(url)
         .send()
-        .map_err(|_| Error::new("No se pudo descargar el manifiesto."))?;
+        .map_err(|_| Error::new("errors.manifest.downloadFailed"))?;
     require(
         response.status().as_u16() == 200,
-        "No se pudo descargar el manifiesto.",
+        "errors.manifest.downloadFailed",
     )?;
     let mut raw = Vec::new();
     response.take(LIMIT as u64 + 1).read_to_end(&mut raw)?;
-    require(raw.len() <= LIMIT, "Manifiesto demasiado grande.")?;
+    require(raw.len() <= LIMIT, "errors.manifest.tooLarge")?;
     Ok(raw)
 }
 pub fn folded(s: &str) -> String {
@@ -63,7 +63,7 @@ pub fn safe_relative(path: &str, reserved: bool) -> Result<()> {
                     || p.chars()
                         .any(|c| c <= '\x1f' || c == '\x7f' || "\\:<>\"?*".contains(c))
             }),
-        "Ruta de manifiesto insegura.",
+        "errors.manifest.unsafePath",
     )?;
     for p in &parts {
         let stem = p.split('.').next().unwrap_or("").to_uppercase();
@@ -72,14 +72,14 @@ pub fn safe_relative(path: &str, reserved: bool) -> Result<()> {
                 && !(stem.len() == 4
                     && (stem.starts_with("COM") || stem.starts_with("LPT"))
                     && matches!(stem.as_bytes()[3], b'1'..=b'9')),
-            "Ruta de manifiesto reservada.",
+            "errors.manifest.reservedPath",
         )?;
     }
     if reserved {
         require(
             folded(parts[0]) != "combinedata_manifest"
                 && !parts.iter().any(|p| folded(p).starts_with(".stove-")),
-            "Ruta reservada del launcher.",
+            "errors.manifest.reservedLauncherPath",
         )?;
     }
     Ok(())
@@ -91,19 +91,19 @@ fn integer(v: &Value) -> Result<u64> {
                 .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
                 .and_then(|s| s.parse().ok())
         })
-        .ok_or_else(|| Error::new("Metadatos de manifiesto inválidos."))
+        .ok_or_else(|| Error::new("errors.manifest.invalidMetadata"))
 }
 pub fn parse(raw: &[u8], version: u64) -> Result<Vec<Value>> {
-    require(raw.len() <= LIMIT, "Manifiesto demasiado grande.")?;
+    require(raw.len() <= LIMIT, "errors.manifest.tooLarge")?;
     let value: Value = serde_json::from_slice(raw)?;
     require(
         value["service_code"] == GAME && value["version_no"].as_u64() == Some(version),
-        "Identidad o versión de manifiesto inesperada.",
+        "errors.manifest.unexpectedIdentity",
     )?;
     let files = value["files"]
         .as_array()
-        .ok_or_else(|| Error::new("Manifiesto sin archivos."))?;
-    require(files.len() <= 100000, "Demasiados archivos.")?;
+        .ok_or_else(|| Error::new("errors.manifest.noFiles"))?;
+    require(files.len() <= 100000, "errors.manifest.tooManyFiles")?;
     let mut ids = HashSet::new();
     let mut seen = HashSet::new();
     let mut result = Vec::new();
@@ -112,26 +112,26 @@ pub fn parse(raw: &[u8], version: u64) -> Result<Vec<Value>> {
     for record in files {
         let record = record
             .as_str()
-            .ok_or_else(|| Error::new("Registro inválido"))?;
-        require(record.chars().count() <= 8192, "Registro demasiado largo")?;
+            .ok_or_else(|| Error::new("errors.manifest.invalidRecord"))?;
+        require(record.chars().count() <= 8192, "errors.manifest.logTooLong")?;
         let f: Vec<_> = record.split('|').map(str::trim).collect();
         require(
             f.len() >= 3
                 && !f[0].is_empty()
                 && f[0].bytes().all(|c| c.is_ascii_digit())
                 && ids.insert(f[0]),
-            "Identificador duplicado o inválido.",
+            "errors.manifest.duplicateOrInvalidId",
         )?;
         let kind = f[1];
         let path = f[2].strip_prefix('/').unwrap_or(f[2]);
         safe_relative(path, true)?;
-        require(seen.insert(folded(path)), "Ruta duplicada en manifiesto.")?;
+        require(seen.insert(folded(path)), "errors.manifest.duplicatePath")?;
         let mut item = json!({"kind":kind,"path":path});
         match kind {
             "F" => {
                 require(
                     matches!(f.len(), 12 | 13 | 16) && f[5] == "gz",
-                    "Codificación de archivo no compatible.",
+                    "errors.manifest.unsupportedEncoding",
                 )?;
                 require(
                     match f.len() {
@@ -140,54 +140,54 @@ pub fn parse(raw: &[u8], version: u64) -> Result<Vec<Value>> {
                         16 => f[10..] == ["a", "", "", "", "0", ""],
                         _ => false,
                     },
-                    "Perfil de hash no compatible.",
+                    "errors.manifest.unsupportedHashProfile",
                 )?;
                 for i in [3, 4, 6, 7] {
                     require(
                         !f[i].is_empty() && f[i].bytes().all(|c| c.is_ascii_digit()),
-                        "Coordenada de paquete inválida.",
+                        "errors.manifest.invalidPackageCoordinate",
                     )?;
                 }
                 for i in [8, 9] {
                     require(
                         f[i].len() == 32 && f[i].bytes().all(|c| c.is_ascii_hexdigit()),
-                        "Hash de paquete inválido.",
+                        "errors.manifest.invalidPackageHash",
                     )?;
                 }
                 for (name, index) in [("build", 3), ("chunk", 4), ("size", 6), ("packed_size", 7)] {
                     item[name] = json!(f[index]
                         .parse::<u64>()
-                        .map_err(|_| Error::new("Coordenada fuera de rango."))?);
+                        .map_err(|_| Error::new("errors.manifest.coordinateOutOfRange"))?);
                 }
                 item["md5"] = json!(f[8].to_lowercase());
                 item["packed_md5"] = json!(f[9].to_lowercase());
                 item["startpos"] = json!(integer(value.get("startpos").unwrap_or(&json!(0)))?);
                 size = size
                     .checked_add(item["size"].as_u64().unwrap())
-                    .ok_or_else(|| Error::new("Tamaño fuera de rango"))?;
+                    .ok_or_else(|| Error::new("errors.manifest.sizeOutOfRange"))?;
                 packed = packed
                     .checked_add(item["packed_size"].as_u64().unwrap())
-                    .ok_or_else(|| Error::new("Tamaño fuera de rango"))?;
+                    .ok_or_else(|| Error::new("errors.manifest.sizeOutOfRange"))?;
             }
-            "D" => require(f.len() == 3, "Directorio inválido")?,
+            "D" => require(f.len() == 3, "errors.manifest.invalidDirectory")?,
             "G" => require(
                 f.len() == 3
                     || (f.len() == 16
                         && f[3..14].iter().all(|s| s.is_empty())
                         && f[14..] == ["0", ""]),
-                "Archivo generado inválido",
+                "errors.manifest.invalidGenerated",
             )?,
             "R" => require(
                 f.len() == 3 || (f.len() == 4 && f[3].is_empty()),
-                "Eliminación inválida",
+                "errors.manifest.invalidDeletion",
             )?,
-            _ => return Err(Error::new("Instrucción de manifiesto no compatible.")),
+            _ => return Err(Error::new("errors.manifest.unsupportedInstruction")),
         }
         result.push(item);
     }
     require(
         integer(&value["extract_size"])? == size && integer(&value["packed_size"])? == packed,
-        "Tamaño de manifiesto inconsistente.",
+        "errors.manifest.inconsistentSize",
     )?;
     Ok(result)
 }
@@ -255,11 +255,11 @@ pub fn plan(game: &std::path::Path, raw: &[u8], version: u64) -> Result<Value> {
         if item["kind"] == "F" && matches!(status, "missing" | "modified") {
             download = download
                 .checked_add(item["packed_size"].as_u64().unwrap())
-                .ok_or_else(|| Error::new("Tamaño fuera de rango"))?;
+                .ok_or_else(|| Error::new("errors.manifest.sizeOutOfRange"))?;
             staging = staging
                 .checked_add(item["size"].as_u64().unwrap())
                 .and_then(|v| v.checked_add(item["packed_size"].as_u64().unwrap()))
-                .ok_or_else(|| Error::new("Tamaño fuera de rango"))?;
+                .ok_or_else(|| Error::new("errors.manifest.sizeOutOfRange"))?;
         }
     }
     Ok(
@@ -268,21 +268,22 @@ pub fn plan(game: &std::path::Path, raw: &[u8], version: u64) -> Result<Value> {
 }
 pub fn verified(path: &std::path::Path, size: u64, hash: &str) -> Result<bool> {
     let dir = fs::directory(
-        path.parent().ok_or_else(|| Error::new("Ruta inválida"))?,
+        path.parent()
+            .ok_or_else(|| Error::new("errors.fs.invalidPath"))?,
         false,
     )?;
     let name = path
         .file_name()
         .unwrap()
         .to_str()
-        .ok_or_else(|| Error::new("Ruta inválida"))?;
+        .ok_or_else(|| Error::new("errors.fs.invalidPath"))?;
     match dir.symlink_metadata(name) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
         Ok(m) => {
             require(
                 m.is_file() && !m.file_type().is_symlink(),
-                "Archivo de caché inseguro.",
+                "errors.fs.unsafeCacheFile",
             )?;
             if m.len() != size {
                 return Ok(false);

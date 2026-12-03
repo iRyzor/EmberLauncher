@@ -3,7 +3,7 @@ use crate::{
     auth::{self, Session},
     fs,
     install::Installation,
-    require, runtime, sdk_supported, Error, Result, GAME,
+    msg, require, runtime, sdk_supported, Error, Result, GAME,
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -19,8 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
-const NETWORK_ERROR: &str =
-    "Wine no pudo preparar el servicio de red necesario para iniciar el juego.";
+const NETWORK_ERROR: &str = "errors.launch.wineNetworkService";
 
 fn information(tokens: &Value, received: u64) -> Value {
     let mut info = json!({"game_id":GAME,"access_token":tokens["access_token"],"refresh_token":tokens["refresh_token"],"env":"live","gds_isdefault_yn":"n","gds_nation":"DO","gds_regulation":"ETC","gds_timezone":"America/Santo_Domingo","gds_utcoffset":"-240","language":"en"});
@@ -61,7 +60,7 @@ impl Handshake {
         auth::wipe(&mut info);
         require(
             unsafe { ember_protocol::sdk::ember_sdk_info(raw.as_ptr(), raw.len()) } == 0,
-            "Información SDK inválida.",
+            "errors.launch.invalidSdkInfo",
         )?;
         let mut random = Zeroizing::new([0u8; 16]);
         rand::rngs::OsRng.fill_bytes(&mut *random);
@@ -89,7 +88,7 @@ impl Handshake {
                 payload.len(),
             )
         };
-        require(action >= 0, "Falló el intercambio local con el SDK.")?;
+        require(action >= 0, "errors.launch.sdkExchangeFailed")?;
         if action == 2 {
             return Ok(Vec::new());
         }
@@ -106,12 +105,12 @@ impl Handshake {
                 output.len(),
             )
         };
-        require(count >= 0, "No se pudieron construir las respuestas SDK.")?;
+        require(count >= 0, "errors.launch.sdkResponsesFailed")?;
         output.truncate(count as usize);
         require(
             unsafe { ember_protocol::sdk::ember_sdk_step(self.handle, 1, 0, std::ptr::null(), 0) }
                 == 0,
-            "Estado SDK inválido.",
+            "errors.launch.invalidSdkState",
         )?;
         Ok(output)
     }
@@ -140,7 +139,7 @@ fn reader(
 }
 fn status(state: &Arc<Mutex<Value>>, phase: &str, detail: &str, heartbeats: u64) {
     if let Ok(mut v) = state.lock() {
-        *v = json!({"phase":phase,"detail":detail,"heartbeats":heartbeats});
+        *v = json!({"phase":phase,"detail":msg(detail),"heartbeats":heartbeats});
     }
 }
 pub struct Launcher {
@@ -159,12 +158,12 @@ impl Launcher {
         let sdk = i.game().join("bin/BaseSDK.dll");
         require(
             sdk_supported(&fs::hash_path(&sdk, false)?),
-            "El SDK instalado necesita validar un nuevo perfil.",
+            "errors.launch.installedSdkNeedsProfile",
         )?;
         i.executable()?;
         require(
             helper.is_file() && (cfg!(windows) || crate::runtime::resolve(&runner).is_some()),
-            "Falta el ejecutable Wine o el componente de comunicación.",
+            "errors.launch.missingWineOrComponent",
         )?;
         let users = if cfg!(windows) {
             std::env::var_os("LOCALAPPDATA")
@@ -188,9 +187,7 @@ impl Launcher {
                         .starts_with("STOVEPCSDK3")
                         && entry.path().join("StoveConfigs/launcherData.json").exists()
                     {
-                        return Err(Error::new(
-                            "Existe una configuración del canal SDK que requiere revisión.",
-                        ));
+                        return Err(Error::new("errors.launch.sdkChannelConfigNeedsReview"));
                     }
                 }
             }
@@ -198,10 +195,10 @@ impl Launcher {
         let lock = fs::Lock::game(&i.game())?;
         require(
             sdk_supported(&fs::hash_path(&sdk, false)?),
-            "El SDK cambió antes del arranque.",
+            "errors.launch.sdkChangedBeforeStart",
         )?;
         let state = Arc::new(Mutex::new(
-            json!({"phase":"launch_preparing","detail":"Preparando el canal local del SDK.","heartbeats":0}),
+            json!({"phase":"launch_preparing","detail":msg("state.preparingSdkChannel"),"heartbeats":0}),
         ));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, done) = mpsc::channel();
@@ -226,11 +223,11 @@ impl Launcher {
                 let detail = if result
                     .as_ref()
                     .err()
-                    .is_some_and(|error| error.message == NETWORK_ERROR)
+                    .is_some_and(|error| error.key == NETWORK_ERROR)
                 {
                     NETWORK_ERROR
                 } else {
-                    "Falló el arranque o el intercambio local con el SDK. Los tokens no se muestran."
+                    "errors.launch.sdkStartupExchangeFailed"
                 };
                 status(&local_state, "launch_error", detail, 0);
             }
@@ -245,7 +242,7 @@ impl Launcher {
     }
     pub fn snapshot(&self) -> Value {
         self.state.lock().map(|s| s.clone()).unwrap_or(
-            json!({"phase":"launch_error","detail":"Motor no disponible.","heartbeats":0}),
+            json!({"phase":"launch_error","detail":msg("errors.engine.unavailable"),"heartbeats":0}),
         )
     }
     pub fn close(&mut self) {
@@ -320,7 +317,7 @@ fn worker(
             .0
             .stderr
             .take()
-            .ok_or_else(|| Error::new("Canal no disponible"))?,
+            .ok_or_else(|| Error::new("errors.launch.channelUnavailable"))?,
         512,
     );
     let stdout = reader(
@@ -328,7 +325,7 @@ fn worker(
             .0
             .stdout
             .take()
-            .ok_or_else(|| Error::new("Canal no disponible"))?,
+            .ok_or_else(|| Error::new("errors.launch.channelUnavailable"))?,
         65535,
     );
     let (tx, ack) = writer(
@@ -336,7 +333,7 @@ fn worker(
             .0
             .stdin
             .take()
-            .ok_or_else(|| Error::new("Canal no disponible"))?,
+            .ok_or_else(|| Error::new("errors.launch.channelUnavailable"))?,
         stop.clone(),
     );
     let mut diagnostics = Vec::new();
@@ -347,13 +344,13 @@ fn worker(
         }
         require(
             Instant::now() < deadline,
-            "El componente de comunicación tardó demasiado.",
+            "errors.launch.commComponentTimeout",
         )?;
         match stderr.recv_timeout(Duration::from_millis(500)) {
             Ok(Ok(data)) => {
                 require(
                     !data.is_empty() && diagnostics.len() + data.len() <= 8192,
-                    "Componente no disponible.",
+                    "errors.launch.componentUnavailable",
                 )?;
                 diagnostics.extend(data);
                 let clean: Vec<_> = diagnostics
@@ -372,7 +369,7 @@ fn worker(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => (),
-            _ => return Err(Error::new("Componente no disponible.")),
+            _ => return Err(Error::new("errors.launch.componentUnavailable")),
         }
     }
     if stop.load(Ordering::Relaxed) {
@@ -386,7 +383,7 @@ fn worker(
     status(
         state,
         "launch_waiting_sdk",
-        "El juego se inició. Esperando la conexión de su SDK.",
+        "state.gameStartedWaitingSdk",
         0,
     );
     let mut decoder = ember_protocol::codec::Decoder::new();
@@ -407,29 +404,34 @@ fn worker(
         let _ = game.try_wait();
         require(
             Instant::now() < deadline,
-            "El SDK no mantuvo la conexión dentro del tiempo permitido.",
+            "errors.launch.sdkConnectionTimeout",
         )?;
         match stdout.recv_timeout(Duration::from_millis(500)) {
             Ok(Ok(data)) => {
                 if data.is_empty() {
-                    require(decoder.finish() == 0, "Paquete SDK incompleto.")?;
-                    status(state,"launch_closed","Se cerró la conexión del SDK. Comprueba el resultado en la ventana del juego.",handshake.heartbeat());
+                    require(decoder.finish() == 0, "errors.launch.sdkPackageIncomplete")?;
+                    status(
+                        state,
+                        "launch_closed",
+                        "state.sdkConnectionClosed",
+                        handshake.heartbeat(),
+                    );
                     return Ok(());
                 }
                 let mut packets = Packets(Vec::new());
                 require(
                     unsafe { decoder.feed(&data, sink, (&mut packets as *mut Packets).cast()) }
                         == 0,
-                    "Paquete SDK inválido.",
+                    "errors.launch.sdkPackageInvalid",
                 )?;
                 for (id, payload) in packets.0 {
                     let response = handshake.receive(id, &payload)?;
                     if !response.is_empty() {
                         tx.send(response)
-                            .map_err(|_| Error::new("Canal no disponible"))?;
+                            .map_err(|_| Error::new("errors.launch.channelUnavailable"))?;
                         require(
                             ack.recv_timeout(Duration::from_secs(5)).unwrap_or(false),
-                            "El canal no recibió las respuestas.",
+                            "errors.launch.channelNoResponses",
                         )?;
                     }
                     if unsafe {
@@ -443,12 +445,17 @@ fn worker(
                     } == 1
                     {
                         deadline = Instant::now() + Duration::from_secs(300);
-                        status(state,"launch_info_sent","Los datos de sesión se enviaron al SDK. Comprueba si puedes entrar al juego.",handshake.heartbeat());
+                        status(
+                            state,
+                            "launch_info_sent",
+                            "state.sessionDataSent",
+                            handshake.heartbeat(),
+                        );
                     }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => (),
-            _ => return Err(Error::new("Canal SDK no disponible.")),
+            _ => return Err(Error::new("errors.launch.sdkChannelUnavailable")),
         }
     }
     Ok(())
@@ -460,7 +467,7 @@ impl Launcher {
         let (_tx, done) = mpsc::channel();
         Self {
             state: Arc::new(Mutex::new(
-                json!({"phase":"launch_info_sent","detail":"synthetic","heartbeats":1}),
+                json!({"phase":"launch_info_sent","detail":msg("state.sessionDataSent"),"heartbeats":1}),
             )),
             stop: Arc::new(AtomicBool::new(false)),
             done,
@@ -499,9 +506,10 @@ mod network_tests {
             &stop,
         )
         .unwrap_err();
-        assert_eq!(error.message, NETWORK_ERROR);
-        assert!(!error.message.contains("1058"));
-        assert!(!error.message.contains("synthetic"));
+        assert_eq!(error.key, NETWORK_ERROR);
+        assert!(error.params.is_empty());
+        assert!(!error.to_string().contains("1058"));
+        assert!(!error.to_string().contains("synthetic"));
         assert!(!installation.root.exists());
     }
 }

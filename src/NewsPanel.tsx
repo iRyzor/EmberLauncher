@@ -1,4 +1,4 @@
-import { t, localizeMessage } from "./i18n";
+import { t, localize, labelFor } from "./i18n";
 import { useLocale } from "./useLocale";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -11,11 +11,21 @@ import {
 import {
   newsRequest,
   openNewsOriginal,
+  type Message,
   type NewsItem,
   type NewsResponse,
 } from "./api";
 import { newsContent, allowedNewsImage } from "./newsContent";
 import type { Game } from "./games";
+
+// Stable category ids emitted by the engine, plus the local "all" filter.
+const newsCategories = [
+  "all",
+  "announcements",
+  "updates",
+  "incidents",
+  "teamNotes",
+];
 
 export function NewsPanel({ game }: { game: Game }) {
   const locale = useLocale();
@@ -26,8 +36,8 @@ export function NewsPanel({ game }: { game: Game }) {
   const [feed, setFeed] = useState<NewsResponse | null>(null);
   const [selected, setSelected] = useState<NewsItem | null>(null);
   const [detail, setDetail] = useState<NewsResponse | null>(null);
-  const [error, setError] = useState("");
-  const [category, setCategory] = useState("Todas");
+  const [error, setError] = useState<Message | null>(null);
+  const [category, setCategory] = useState("all");
   const [retry, setRetry] = useState(0);
   const reader = useRef<HTMLElement>(null);
   const panel = useRef<HTMLElement>(null);
@@ -36,7 +46,7 @@ export function NewsPanel({ game }: { game: Game }) {
     setSelected(null);
     setFeed(null);
     setDetail(null);
-    setCategory("Todas");
+    setCategory("all");
   }, [game.id]);
   useEffect(() => {
     let active = true;
@@ -53,12 +63,12 @@ export function NewsPanel({ game }: { game: Game }) {
         if (!active) return;
         if (selected) setDetail(response);
         else setFeed(response);
-        setError("");
+        setError(null);
         if (response.loading) timer = setTimeout(load, 1000);
         else timer = setTimeout(load, 15 * 60 * 1000);
       } catch {
         if (active) {
-          setError("No se pudo cargar el contenido. Puedes seguir jugando.");
+          setError({ key: "news.loadContentFailed" });
           timer = setTimeout(load, 30000);
         }
       }
@@ -82,7 +92,7 @@ export function NewsPanel({ game }: { game: Game }) {
   );
   const items = feed?.news?.items || [];
   const filtered =
-    category === "Todas"
+    category === "all"
       ? items
       : items.filter((item) => item.category === category);
   const newest = filtered.reduce<NewsItem | null>(
@@ -91,11 +101,11 @@ export function NewsPanel({ game }: { game: Game }) {
     null,
   );
   const current = selected ? detail : feed;
-  const message = localizeMessage(error || current?.error);
+  const message = localize(error ?? current?.error);
   const back = () => {
     setSelected(null);
     setDetail(null);
-    setError("");
+    setError(null);
     const id = selected?.id;
     setTimeout(
       () =>
@@ -109,14 +119,14 @@ export function NewsPanel({ game }: { game: Game }) {
     <section ref={panel} className="news-panel" aria-labelledby="news-title">
       <div className="section-heading news-heading">
         <div>
-          <h3 id="news-title">{t("Noticias y anuncios")}</h3>
-          <p>{t("Publicaciones oficiales de STOVE · Inglés")}</p>
+          <h3 id="news-title">{t("news.title")}</h3>
+          <p>{t("news.subtitle")}</p>
         </div>
         <button
           className="outline"
           disabled={!!current?.loading}
           onClick={() => setRetry((v) => v + 1)}
-          aria-label={t("Actualizar noticias")}
+          aria-label={t("news.refresh")}
         >
           <RefreshCw size={16} className={current?.loading ? "spin" : ""} />
         </button>
@@ -129,22 +139,22 @@ export function NewsPanel({ game }: { game: Game }) {
           aria-labelledby="article-title"
         >
           <button className="news-back" onClick={back}>
-            <ArrowLeft size={16} /> {t("Volver a noticias")}{" "}
+            <ArrowLeft size={16} /> {t("news.backToNews")}{" "}
           </button>
           <span className="news-category">
-            {localizeMessage(selected.category)}
+            {labelFor("news.category", selected.category)}
           </span>
           <h2 id="article-title">{selected.title}</h2>
           <p className="news-meta">
             <time dateTime={new Date(selected.published_at).toISOString()}>
               {date(selected.published_at)}
             </time>{" "}
-            · {t("Equipo de {game}", { game: game.title })}
+            · {t("news.teamOf", { game: game.title })}
           </p>
           {!article && current?.loading && (
             <p role="status">
               <LoaderCircle className="spin" size={18} />{" "}
-              {t("Cargando publicación…")}{" "}
+              {t("news.loadingArticle")}{" "}
             </p>
           )}
           {message && (
@@ -159,22 +169,17 @@ export function NewsPanel({ game }: { game: Game }) {
             />
           )}
           <div className="news-source">
-            <p>
-              {" "}
-              {t(
-                "Contenido de STOVE. Vídeos y enlaces interactivos están disponibles en la publicación original.",
-              )}{" "}
-            </p>
+            <p> {t("news.originalContentNotice")} </p>
             <button
               className="outline"
               onClick={() =>
                 void openNewsOriginal(selected.url).catch(() =>
-                  setError("No se pudo abrir el original."),
+                  setError({ key: "news.openOriginalFailed" }),
                 )
               }
             >
               {" "}
-              {t("Ver original en STOVE")} <ArrowUpRight size={16} />
+              {t("news.viewOriginal")} <ArrowUpRight size={16} />
             </button>
           </div>
         </article>
@@ -183,49 +188,38 @@ export function NewsPanel({ game }: { game: Game }) {
           <div
             className="news-filters"
             role="group"
-            aria-label={t("Categorías de noticias")}
+            aria-label={t("news.categoriesLabel")}
           >
-            {[
-              "Todas",
-              "Anuncios",
-              "Actualizaciones",
-              "Incidencias",
-              "Notas del equipo",
-            ].map((label) => (
+            {newsCategories.map((id) => (
               <button
-                key={label}
-                aria-pressed={category === label}
+                key={id}
+                aria-pressed={category === id}
                 onClick={() => {
-                  setCategory(label);
+                  setCategory(id);
                   setVisibleCount(6);
                 }}
               >
-                {localizeMessage(label)}
+                {labelFor("news.category", id)}
               </button>
             ))}
           </div>
           {(!feed || (!items.length && feed.loading)) && !error && (
             <p className="news-notice" role="status">
               <LoaderCircle className="spin" size={18} />{" "}
-              {t("Cargando noticias…")}{" "}
+              {t("news.loading")}{" "}
             </p>
           )}
           {message && (
             <p className="news-notice" role="status">
               {message}
-              {items.length > 0 && t(" Mostramos la última copia disponible.")}
+              {items.length > 0 && t("news.cachedCopySuffix")}
             </p>
           )}
           {feed?.news?.partial && (
-            <p className="news-notice">
-              {" "}
-              {t("Algunas categorías no pudieron actualizarse.")}{" "}
-            </p>
+            <p className="news-notice"> {t("news.partialFailure")} </p>
           )}
           {feed?.cached && (
-            <p className="news-notice">
-              {t("Actualizando las noticias guardadas…")}
-            </p>
+            <p className="news-notice">{t("news.refreshingCached")}</p>
           )}
           <div className="news-grid">
             {filtered.slice(0, visibleCount).map((item) => (
@@ -237,7 +231,7 @@ export function NewsPanel({ game }: { game: Game }) {
                 data-article-id={item.id}
                 onClick={(event) => {
                   setDetail(null);
-                  setError("");
+                  setError(null);
                   setSelected(item);
                 }}
               >
@@ -255,7 +249,7 @@ export function NewsPanel({ game }: { game: Game }) {
                 )}
                 <div className="news-card-copy">
                   <span className="news-category">
-                    {localizeMessage(item.category)}
+                    {labelFor("news.category", item.category)}
                   </span>
                   <h4>{item.title}</h4>
                   <p>{item.summary}</p>
@@ -265,7 +259,7 @@ export function NewsPanel({ game }: { game: Game }) {
                     </time>
                     {item.id === newest?.id && (
                       <span className="news-latest-label">
-                        {t("Más reciente")}
+                        {t("news.newest")}
                       </span>
                     )}
                   </div>
@@ -279,19 +273,16 @@ export function NewsPanel({ game }: { game: Game }) {
               onClick={() => setVisibleCount((v) => v + 6)}
             >
               {" "}
-              {t("Ver más noticias")}{" "}
+              {t("news.showMore")}{" "}
             </button>
           )}
           {feed && !feed.loading && !filtered.length && !message && (
-            <p className="news-notice">
-              {" "}
-              {t("No hay publicaciones en esta categoría.")}{" "}
-            </p>
+            <p className="news-notice"> {t("news.emptyCategory")} </p>
           )}
           {feed?.news?.fetched_at && (
             <p className="news-meta">
               {" "}
-              {t("Última consulta:")}{" "}
+              {t("news.lastChecked")}{" "}
               {new Intl.DateTimeFormat(locale, {
                 dateStyle: "short",
                 timeStyle: "short",

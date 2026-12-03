@@ -46,7 +46,7 @@ class RustEngineTests(unittest.TestCase):
                 self.assertFalse(state['game_installed'])
                 self.assertFalse(state['game_running'])
                 self.assertEqual(state['platform'],sys.platform)
-            self.assertEqual(states[1]['error'],'Operación no disponible.')
+            self.assertEqual(states[1]['error'],{'key':'errors.engine.operationUnavailable','params':{}})
             self.assertEqual(states[-1],{'closed':True})
             self.assertFalse(absent.exists())
 
@@ -96,5 +96,5 @@ class RustEngineTests(unittest.TestCase):
             result=subprocess.run([str(BINARY),'--root',str(root)],input='bad\n'+('x'*16385)+'\n',
                 capture_output=True,text=True,encoding="utf-8",timeout=10,env=environment(folder))
             self.assertEqual(result.returncode,0)
-            self.assertEqual(json.loads(result.stdout),{'error':'Petición inválida.'})
+            self.assertEqual(json.loads(result.stdout),{'error':{'key':'errors.request.invalid','params':{}}})
             self.assertFalse(root.exists())

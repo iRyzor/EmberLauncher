@@ -65,70 +65,31 @@ export function translate(
 }
 export const t = translate;
 
-// Presentation adapter for the engine's existing Spanish message contract.
-// Only display messages pass through here, never paths, RPC actions, tokens or article content.
-const dynamicMessages: [RegExp, MessageKey, string[]][] = [
-  [
-    /^STOVE respondió HTTP (\d+)\.$/,
-    "STOVE respondió HTTP {status}.",
-    ["status"],
-  ],
-  [
-    /^STOVE rechazó la autenticación \(código (-?\d+)\)\.$/,
-    "STOVE rechazó la autenticación (código {code}).",
-    ["code"],
-  ],
-  [
-    /^El juego está en mantenimiento en STOVE hasta el (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC\.$/,
-    "El juego está en mantenimiento en STOVE hasta el {end} UTC.",
-    ["end"],
-  ],
-  [
-    /^El juego está en mantenimiento en STOVE\.$/,
-    "El juego está en mantenimiento en STOVE.",
-    [],
-  ],
-  [
-    /^STOVE rechazó la operación \(código (-?\d+)\)\.$/,
-    "STOVE rechazó la operación (código {code}).",
-    ["code"],
-  ],
-  [
-    /^STOVE devolvió una respuesta inesperada o la petición no está permitida \(([a-z_]+)\)\.$/,
-    "STOVE devolvió una respuesta inesperada o la petición no está permitida ({kind}).",
-    ["kind"],
-  ],
-  [
-    /^Descargando WebView2 de Microsoft: ([\d.]+) \/ ([\d.]+) MiB\.$/,
-    "Descargando WebView2 de Microsoft: {downloaded} / {total} MiB.",
-    ["downloaded", "total"],
-  ],
-  [
-    /^Descargando WebView2 de Microsoft: ([\d.]+) MiB\.$/,
-    "Descargando WebView2 de Microsoft: {downloaded} MiB.",
-    ["downloaded"],
-  ],
-];
-export function localizeMessage(
-  message: string | null | undefined,
+export type LocalizedMessage = { key: string; params?: Parameters };
+
+// Engine messages are `{key, params}` objects naming a catalog entry. Anything
+// the catalog does not know is reported as such instead of being rendered raw,
+// so a stale or foreign key can never crash the UI or leak arbitrary text.
+export function localize(
+  message: LocalizedMessage | null | undefined,
   language: Locale = locale,
 ): string {
-  if (!message) return "";
-  if (Object.hasOwn(en, message))
-    return translate(message as MessageKey, {}, language);
-  for (const [pattern, key, names] of dynamicMessages) {
-    const match = message.match(pattern);
-    if (match)
-      return translate(
-        key,
-        Object.fromEntries(
-          names.map((name, index) => [name, match[index + 1]]),
-        ),
-        language,
-      );
-  }
-  // Preserve unknown diagnostics verbatim rather than hiding their meaning.
-  return message;
+  if (!message || typeof message.key !== "string" || !message.key) return "";
+  if (Object.hasOwn(catalogs[language], message.key))
+    return translate(message.key as MessageKey, message.params ?? {}, language);
+  return translate("errors.unknown", { key: message.key }, language);
+}
+// Enumerated engine identifiers (update actions, news categories) are
+// translated under `<prefix>.<id>`; an unknown id is shown as-is.
+export function labelFor(
+  prefix: string,
+  id: string,
+  language: Locale = locale,
+): string {
+  const key = `${prefix}.${id}`;
+  return Object.hasOwn(catalogs[language], key)
+    ? translate(key as MessageKey, {}, language)
+    : id;
 }
 export function formatNumber(value: number, digits = 0): string {
   return new Intl.NumberFormat(locale, {

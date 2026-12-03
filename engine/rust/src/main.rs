@@ -1,5 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-use ember_engine::{engine::Engine, require, Error, Result};
+use ember_engine::{engine::Engine, msg, require, Error, Result};
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, Read, Write},
@@ -19,11 +19,11 @@ fn run() -> Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("--inspect-plan") {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
-        require(args.len() == 3, "Argumentos inválidos")?;
+        require(args.len() == 3, "errors.request.invalidArguments")?;
         let version = args[2]
             .to_string_lossy()
             .parse::<u64>()
-            .map_err(|_| Error::new("Versión inválida"))?;
+            .map_err(|_| Error::new("errors.download.invalidVersion"))?;
         let raw = ember_engine::fs::read(
             std::path::Path::new(&args[1]),
             ember_engine::manifest::LIMIT,
@@ -41,7 +41,7 @@ fn run() -> Result<()> {
         let name = arg.to_string_lossy();
         let value = args
             .next()
-            .ok_or_else(|| Error::new("Argumentos inválidos"))?;
+            .ok_or_else(|| Error::new("errors.request.invalidArguments"))?;
         match name.as_ref() {
             "--root" => root = Some(PathBuf::from(value)),
             "--helper" => helper = Some(PathBuf::from(value)),
@@ -50,11 +50,11 @@ fn run() -> Result<()> {
                     value
                         .to_string_lossy()
                         .parse::<u16>()
-                        .map_err(|_| Error::new("Puerto inválido"))?,
+                        .map_err(|_| Error::new("errors.request.invalidPort"))?,
                 )
             }
             "--key" => key = Some(value.to_string_lossy().to_string()),
-            _ => return Err(Error::new("Argumento no permitido")),
+            _ => return Err(Error::new("errors.request.argumentNotAllowed")),
         }
     }
     let helper = helper.unwrap_or_else(|| {
@@ -73,10 +73,10 @@ fn run() -> Result<()> {
                 && key
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
-            "Clave de vista previa inválida",
+            "errors.request.invalidPreviewKey",
         )?;
         let server = tiny_http::Server::http(("127.0.0.1", port))
-            .map_err(|_| Error::new("No se pudo abrir la vista previa"))?;
+            .map_err(|_| Error::new("errors.request.previewFailed"))?;
         for mut request in server.incoming_requests() {
             let host = request
                 .headers()
@@ -111,7 +111,7 @@ fn run() -> Result<()> {
             {
                 dispatch(&engine, &bytes)
             } else {
-                json!({"error":"Petición inválida."})
+                json!({"error":msg("errors.request.invalid")})
             };
             let raw = serde_json::to_vec(&result)?;
             let response = tiny_http::Response::from_data(raw)
@@ -164,13 +164,13 @@ fn run() -> Result<()> {
 }
 fn dispatch(engine: &ember_engine::engine::Shared, bytes: &[u8]) -> Value {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-        return json!({"error":"Petición inválida."});
+        return json!({"error":msg("errors.request.invalid")});
     };
     let Some(action) = value["action"].as_str() else {
-        return json!({"error":"Petición inválida."});
+        return json!({"error":msg("errors.request.invalid")});
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         Engine::dispatch(engine, action, &value["payload"])
     }))
-    .unwrap_or_else(|_| json!({"error":"No se pudo completar la operación."}))
+    .unwrap_or_else(|_| json!({"error":msg("errors.engine.operationFailed")}))
 }
