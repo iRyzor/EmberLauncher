@@ -316,7 +316,7 @@
   "errors.updates.unknownInstalledVersion": "No se conoce la versión instalada.",
   "errors.updates.unsupportedInventorySchema": "Esquema del inventario no compatible.",
   "experimental.badge": "Experimental",
-  "experimental.body": "{game} no se ha probado en Linux. Su anticheat ({anticheat}) puede negarse a iniciar y es posible que marque o sancione tu cuenta. Continúa solo si aceptas ese riesgo.",
+  "experimental.body": "{game} es experimental en Linux. Su anticheat ({anticheat}) puede negarse a iniciar y es posible que marque o sancione tu cuenta. Continúa solo si aceptas ese riesgo.",
   "experimental.confirm": "Lo entiendo, continuar",
   "experimental.title": "{game} es experimental",
   "install.alreadyInstalled": "Ya tengo el juego instalado",

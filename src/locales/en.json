@@ -316,7 +316,7 @@
   "errors.updates.unknownInstalledVersion": "The installed version is unknown.",
   "errors.updates.unsupportedInventorySchema": "Unsupported inventory schema.",
   "experimental.badge": "Experimental",
-  "experimental.body": "{game} has not been tested on Linux. Its anti-cheat ({anticheat}) may refuse to start, and it may flag or sanction your account. Continue only if you accept that risk.",
+  "experimental.body": "{game} is experimental on Linux. Its anti-cheat ({anticheat}) may refuse to start, and it may flag or sanction your account. Continue only if you accept that risk.",
   "experimental.confirm": "I understand, continue",
   "experimental.title": "{game} is experimental",
   "install.alreadyInstalled": "I already have the game installed",
