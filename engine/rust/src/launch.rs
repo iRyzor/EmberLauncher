@@ -154,7 +154,7 @@ pub struct Launcher {
 impl Launcher {
     pub fn start(
         i: Installation,
-        runner: String,
+        runner: crate::runtime::Runner,
         helper: std::path::PathBuf,
         tokens: Value,
         gds: Value,
@@ -166,7 +166,7 @@ impl Launcher {
         )?;
         i.executable()?;
         require(
-            helper.is_file() && (cfg!(windows) || crate::runtime::resolve(&runner).is_some()),
+            helper.is_file() && (cfg!(windows) || crate::runtime::resolve(&runner.path).is_some()),
             "errors.launch.missingWineOrComponent",
         )?;
         let users = if cfg!(windows) {
@@ -295,7 +295,7 @@ fn writer(
 }
 fn worker(
     i: &Installation,
-    runner: &str,
+    runner: &runtime::Runner,
     helper: &Path,
     mut handshake: Handshake,
     state: &Arc<Mutex<Value>>,
@@ -504,7 +504,7 @@ mod network_tests {
         let stop = Arc::new(AtomicBool::new(false));
         let error = worker(
             &installation,
-            runner.to_str().unwrap(),
+            &runtime::Runner::new(runner.to_str().unwrap(), vec![]),
             &temp.path().join("helper.exe"),
             Handshake::new(
                 installation.game,

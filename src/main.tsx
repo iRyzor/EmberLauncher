@@ -34,15 +34,13 @@ import {
   messageOf,
   type Message,
   type Snapshot,
+  type GameSnapshot,
 } from "./api";
 import { getVersion } from "@tauri-apps/api/app";
 import "./style.css";
 import { games, type Game } from "./games";
 import { NewsPanel } from "./NewsPanel";
 
-// The engine manages a single installation, which belongs to the first catalog
-// entry until per-game installations exist.
-const engineGame: Game = games[0];
 // The game's key art feeds the `--game-art` custom property used by style.css.
 const artStyle = (game: Game) =>
   ({ "--game-art": `url("${game.artwork}")` }) as React.CSSProperties;
@@ -50,11 +48,17 @@ const initial: Snapshot = {
   phase: "loading",
   detail: { key: "state.connectingToLauncher" },
   connected: false,
-  version: null,
-  prepared: false,
   root: "",
   runner: "wine",
+  games: {},
+};
+// Stands in for a game the engine does not manage (news-only, or not loaded yet).
+const noGame: GameSnapshot = {
+  version: null,
+  prepared: false,
   game_installed: false,
+  runner: "wine",
+  env: "",
 };
 function bytes(value: number) {
   if (value >= 1024 ** 3) return `${formatNumber(value / 1024 ** 3, 2)} GB`;
@@ -90,6 +94,34 @@ function RunnerPicker({
     </label>
   );
 }
+// Chooses which installable game the updates and settings pages act on.
+function GamePicker({
+  games,
+  value,
+  onChange,
+}: {
+  games: Game[];
+  value: string;
+  onChange: (id: string) => void;
+}) {
+  useLocale();
+  return (
+    <label className="game-picker">
+      {t("library.gamesHeading")}
+      <select
+        className="runner-select"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        {games.map((game) => (
+          <option key={game.id} value={game.id}>
+            {game.title}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
 function App() {
   const locale = useLocale();
   const [launcherVersion, setLauncherVersion] = useState(
@@ -98,6 +130,7 @@ function App() {
   const [state, setState] = useState(initial),
     [page, setPage] = useState("library"),
     [selectedGame, setSelectedGame] = useState<Game | null>(null),
+    [pickedId, setPickedId] = useState<string | null>(null),
     [modal, setModal] = useState(false),
     [setup, setSetup] = useState(false),
     [advanced, setAdvanced] = useState(false),
@@ -108,6 +141,9 @@ function App() {
     [prefix, setPrefix] = useState(""),
     [env, setEnv] = useState(""),
     [runner, setRunner] = useState("wine"),
+    [gameRunner, setGameRunner] = useState(""),
+    [gameEnv, setGameEnv] = useState(""),
+    [gameEnvDefault, setGameEnvDefault] = useState(true),
     [newRoot, setNewRoot] = useState(""),
     [newPrefix, setNewPrefix] = useState(""),
     [uninstallTarget, setUninstallTarget] = useState<string | null>(null);
@@ -162,6 +198,65 @@ function App() {
       setBusy(false);
     }
   };
+  // Games the engine installs; news-only catalog games are not in `state.games`.
+  const installable = games.filter((g) => state.games?.[g.id]);
+  // The game that installs, updates and settings act on: the one open in the
+  // library, else the one picked on those pages, else the first.
+  const focus: Game | undefined =
+    (selectedGame && state.games?.[selectedGame.id]
+      ? selectedGame
+      : installable.find((g) => g.id === pickedId)) ?? installable[0];
+  const gs: GameSnapshot = (focus && state.games?.[focus.id]) || noGame;
+  const gameStates = Object.values(state.games ?? {});
+  const anyRunning = gameStates.some((g) => g.game_running || g.game_starting);
+  const running = !!gs.game_running || !!gs.game_starting;
+  const operation = busy || !!state.job?.running;
+  // One heavy job runs at a time. It blocks a game only when it works on that game
+  // (or on no game, like preparing a prefix); other games can still start and stop.
+  const jobHere = !state.job?.game_id || state.job.game_id === focus?.id;
+  const jobGame = games.find((g) => g.id === state.job?.game_id);
+  const launchBlocked = busy || (!!state.job?.running && jobHere);
+  const panelJob = jobHere ? state.job : undefined;
+  const jobOf = (kind: string) =>
+    state.job?.kind === kind && jobHere ? state.job : undefined;
+  const depJob = jobOf("prepare_dependencies");
+  const uninstallJob = jobOf("uninstall");
+  const restoring =
+    !!state.job?.running && state.job.kind === "restore_account";
+  const stopping = !!gs.stop?.running;
+  const anyStopping = gameStates.some((g) => g.stop?.running);
+  const version = gs.version === null ? "—" : String(gs.version);
+  const status = restoring
+    ? t("auth.restoringSession")
+    : anyStopping
+      ? t("library.closingGame")
+      : anyRunning
+        ? t("library.gameRunning")
+        : state.job?.running && jobGame
+          ? t("library.jobOnGame", { game: jobGame.title })
+          : state.connected
+            ? t("account.connectedStatus")
+            : t("account.noAccountConnection");
+  // A short installed/running/busy note for a game, shown in the sidebar and library.
+  const gameNote = (game: Game) => {
+    const g = state.games?.[game.id];
+    if (!g) return t("library.newsOnlyBadge");
+    if (g.stop?.running) return t("library.closingGame");
+    if (g.game_running || g.game_starting) return t("library.gameRunning");
+    if (state.job?.running && state.job.game_id === game.id)
+      return t("updates.operationInProgress");
+    return g.game_installed
+      ? t("library.installed")
+      : t("library.availableToInstall");
+  };
+  // Game-scoped actions always say which game they are for.
+  const callGame = (action: string, extra?: Record<string, unknown>) =>
+    focus ? call(action, { game_id: focus.id, ...extra }) : Promise.resolve();
+  useEffect(() => {
+    setGameRunner(gs.runner_override ?? "");
+    setGameEnv(gs.env_override ?? gs.env);
+    setGameEnvDefault(gs.env_override == null);
+  }, [focus?.id, gs.runner_override, gs.env_override]);
   useEffect(() => {
     void observe("state");
     const id = setInterval(() => {
@@ -261,12 +356,12 @@ function App() {
     )
       return;
     setupRequested.current = false;
-    if (!state.job.error && state.fresh_destination) {
+    if (!state.job.error && gs.fresh_destination) {
       setSetup(false);
       setPage("downloads");
       setToast({ key: "install.locationPrepared" });
     }
-  }, [state.job, state.fresh_destination]);
+  }, [state.job, gs.fresh_destination]);
   const openCreator = (event: React.MouseEvent<HTMLAnchorElement>) => {
     event.preventDefault();
     void openCreatorProfile().catch(() =>
@@ -277,23 +372,6 @@ function App() {
     setModal(true);
     void call("login");
   };
-  const running = !!state.game_running || !!state.game_starting;
-  const operation = busy || !!state.job?.running;
-  const restoring =
-    !!state.job?.running && state.job.kind === "restore_account";
-  const stopping =
-    !!state.job?.running &&
-    ["stop_game", "force_stop_game"].includes(state.job.kind);
-  const version = state.version === null ? "—" : String(state.version);
-  const status = restoring
-    ? t("auth.restoringSession")
-    : stopping
-      ? t("library.closingGame")
-      : running
-        ? t("library.gameRunning")
-        : state.connected
-          ? t("account.connectedStatus")
-          : t("account.noAccountConnection");
   return (
     <div className="app">
       <aside className="sidebar" inert={modal || setup}>
@@ -333,9 +411,10 @@ function App() {
               {id === "library" && (
                 <span className="count">{games.length}</span>
               )}
-              {id === "downloads" && state.updates?.update_available && (
-                <i className="dot" />
-              )}
+              {id === "downloads" &&
+                gameStates.some((g) => g.updates?.update_available) && (
+                  <i className="dot" />
+                )}
             </button>
           ))}
         </nav>
@@ -361,11 +440,15 @@ function App() {
             }
             onClick={() => {
               setSelectedGame(game);
+              setPickedId(game.id);
               setPage("library");
             }}
           >
             <div className="mini-art" style={artStyle(game)} />
-            <span>{game.title}</span>
+            <span>
+              {game.title}
+              <small className="game-state">{gameNote(game)}</small>
+            </span>
           </button>
         ))}
         <div className="sidebar-bottom">
@@ -382,7 +465,7 @@ function App() {
           </button>
           <button
             className="profile"
-            disabled={!state.connected && (operation || running)}
+            disabled={!state.connected && (operation || anyRunning)}
             onClick={state.connected ? () => setPage("settings") : login}
           >
             <div className={"avatar " + (state.connected ? "connected" : "")}>
@@ -458,14 +541,14 @@ function App() {
             <div>
               <strong>{t("auth.reconnectTitle")}</strong>
               <p>
-                {running
+                {anyRunning
                   ? t("auth.sessionCloseGameHint")
                   : t("auth.sessionNeedsQr")}
               </p>
             </div>
             <button
               className="outline"
-              disabled={operation || running}
+              disabled={operation || anyRunning}
               onClick={login}
             >
               {" "}
@@ -502,12 +585,14 @@ function App() {
                       {" "}
                       {t("library.genreBadge")} <span>·</span> DECKBUILDING
                     </span>
-                    <span className="installed">
-                      <Check size={12} />{" "}
-                      {state.game_installed
-                        ? t("library.installedBadge")
-                        : t("library.toInstallBadge")}
-                    </span>
+                    {focus === selectedGame && (
+                      <span className="installed">
+                        <Check size={12} />{" "}
+                        {gs.game_installed
+                          ? t("library.installedBadge")
+                          : t("library.toInstallBadge")}
+                      </span>
+                    )}
                   </div>
                   <div className="hero-copy">
                     <div className="game-kicker">{selectedGame.publisher}</div>
@@ -522,182 +607,201 @@ function App() {
                     <p>
                       {selectedGame.tagline[locale] ?? selectedGame.tagline.en}
                     </p>
-                    <div className="hero-actions">
-                      <button
-                        className="play primary"
-                        disabled={operation || state.phase === "loading"}
-                        onClick={
-                          running
-                            ? () => void call("stop_game")
-                            : state.recovery_needed ||
-                                state.prepared ||
-                                state.updates?.update_available
-                              ? () => setPage("downloads")
-                              : !state.game_installed
-                                ? state.fresh_destination
-                                  ? () => setPage("downloads")
-                                  : () => setSetup(true)
-                                : state.connected
-                                  ? () => void call("launch")
-                                  : login
-                        }
-                      >
-                        {operation ? (
-                          <LoaderCircle className="spin" size={19} />
-                        ) : running ? (
-                          <Square size={18} fill="currentColor" />
-                        ) : (
-                          <Play size={18} fill="currentColor" />
-                        )}
-                        {stopping
-                          ? t("common.closing")
-                          : state.game_starting
-                            ? t("library.starting")
-                            : running
-                              ? t("library.closeGame")
-                              : operation
-                                ? t("common.preparing")
-                                : state.phase === "loading"
-                                  ? t("common.loading")
-                                  : state.recovery_needed
-                                    ? t("updates.recoverInstall")
-                                    : state.prepared
-                                      ? t("library.reviewInstall")
-                                      : state.updates?.update_available
-                                        ? t("library.updateGame")
-                                        : !state.game_installed
-                                          ? t("install.installGame")
-                                          : state.connected
-                                            ? t("library.playNow")
-                                            : t("auth.signIn")}
-                        <ArrowUpRight size={18} />
-                      </button>
-                      {state.job?.result?.force_required === true &&
-                        running && (
+                    {focus !== selectedGame ? (
+                      <p className="setup-note" role="note">
+                        {t("library.installNotSupported")}
+                      </p>
+                    ) : (
+                      <>
+                        <div className="hero-actions">
                           <button
-                            className="outline"
-                            disabled={operation}
-                            onClick={() => void call("force_stop_game")}
+                            className="play primary"
+                            disabled={
+                              launchBlocked ||
+                              stopping ||
+                              state.phase === "loading"
+                            }
+                            onClick={
+                              running
+                                ? () => void callGame("stop_game")
+                                : gs.recovery_needed ||
+                                    gs.prepared ||
+                                    gs.updates?.update_available
+                                  ? () => setPage("downloads")
+                                  : !gs.game_installed
+                                    ? gs.fresh_destination
+                                      ? () => setPage("downloads")
+                                      : () => setSetup(true)
+                                    : state.connected
+                                      ? () => void callGame("launch")
+                                      : login
+                            }
                           >
-                            {" "}
-                            {t("library.forceClose")}{" "}
+                            {launchBlocked || stopping ? (
+                              <LoaderCircle className="spin" size={19} />
+                            ) : running ? (
+                              <Square size={18} fill="currentColor" />
+                            ) : (
+                              <Play size={18} fill="currentColor" />
+                            )}
+                            {stopping
+                              ? t("common.closing")
+                              : gs.game_starting
+                                ? t("library.starting")
+                                : running
+                                  ? t("library.closeGame")
+                                  : launchBlocked
+                                    ? t("common.preparing")
+                                    : state.phase === "loading"
+                                      ? t("common.loading")
+                                      : gs.recovery_needed
+                                        ? t("updates.recoverInstall")
+                                        : gs.prepared
+                                          ? t("library.reviewInstall")
+                                          : gs.updates?.update_available
+                                            ? t("library.updateGame")
+                                            : !gs.game_installed
+                                              ? t("install.installGame")
+                                              : state.connected
+                                                ? t("library.playNow")
+                                                : t("auth.signIn")}
+                            <ArrowUpRight size={18} />
                           </button>
-                        )}
-                      <button
-                        className="hero-secondary"
-                        onClick={() => setPage("downloads")}
-                        title={t("library.viewUpdates")}
-                        aria-label={t("library.viewUpdates")}
-                      >
-                        <Download size={20} />
-                      </button>
-                    </div>
-                    <div className="hero-foot">
-                      <span className="live-dot" />
-                      {running
-                        ? state.native_game
-                          ? t("library.gameRunning")
-                          : t("library.gameRunningWine")
-                        : state.game_installed
-                          ? t("library.availableInLibrary")
-                          : t("library.installToStart")}
-                      <span className="hero-foot-divider" />{" "}
-                      {t("common.version")} {version}
-                    </div>
+                          {gs.stop?.result?.force_required === true &&
+                            running && (
+                              <button
+                                className="outline"
+                                disabled={busy || stopping}
+                                onClick={() => void callGame("force_stop_game")}
+                              >
+                                {" "}
+                                {t("library.forceClose")}{" "}
+                              </button>
+                            )}
+                          <button
+                            className="hero-secondary"
+                            onClick={() => setPage("downloads")}
+                            title={t("library.viewUpdates")}
+                            aria-label={t("library.viewUpdates")}
+                          >
+                            <Download size={20} />
+                          </button>
+                        </div>
+                        <div className="hero-foot">
+                          <span className="live-dot" />
+                          {running
+                            ? state.native_game
+                              ? t("library.gameRunning")
+                              : t("library.gameRunningWine")
+                            : gs.game_installed
+                              ? t("library.availableInLibrary")
+                              : t("library.installToStart")}
+                          <span className="hero-foot-divider" />{" "}
+                          {t("common.version")} {version}
+                        </div>
+                      </>
+                    )}
                   </div>
                   <div className="hero-number">
-                    01 <span>/ 01</span>
+                    {String(games.indexOf(selectedGame) + 1).padStart(2, "0")}{" "}
+                    <span>/ {String(games.length).padStart(2, "0")}</span>
                   </div>
                 </section>
-                <div className="under-hero">
-                  <div>
-                    <ShieldCheck size={18} />
-                    <span>{t("library.sessionYours")}</span>
-                    <small>
+                {focus === selectedGame && (
+                  <div className="under-hero">
+                    <div>
+                      <ShieldCheck size={18} />
+                      <span>{t("library.sessionYours")}</span>
+                      <small>
+                        {" "}
+                        {state.remember_session
+                          ? t("settings.rememberSessionVault")
+                          : t("library.credentialsMemoryOnly")}{" "}
+                      </small>
+                    </div>
+                    <button onClick={() => setPage("settings")}>
                       {" "}
-                      {state.remember_session
-                        ? t("settings.rememberSessionVault")
-                        : t("library.credentialsMemoryOnly")}{" "}
-                    </small>
+                      {t("library.viewInstall")} <ArrowUpRight size={15} />
+                    </button>
                   </div>
-                  <button onClick={() => setPage("settings")}>
-                    {" "}
-                    {t("library.viewInstall")} <ArrowUpRight size={15} />
-                  </button>
-                </div>
+                )}
                 <NewsPanel game={selectedGame} />
-                <div className="section-heading">
-                  <h3>
-                    {running
-                      ? t("library.yourGame")
-                      : state.game_installed
-                        ? t("library.gameAndAccount")
-                        : t("library.startFirstGame")}
-                  </h3>
-                  <span>{t("library.launcherStatus")}</span>
-                </div>
-                <div className="status-grid">
-                  <article>
-                    <div className="tile-icon">
-                      <Monitor size={19} />
+                {focus === selectedGame && (
+                  <>
+                    <div className="section-heading">
+                      <h3>
+                        {running
+                          ? t("library.yourGame")
+                          : gs.game_installed
+                            ? t("library.gameAndAccount")
+                            : t("library.startFirstGame")}
+                      </h3>
+                      <span>{t("library.launcherStatus")}</span>
                     </div>
-                    <span>{t("library.gameEnvironment")}</span>
-                    <strong>
-                      {state.native_game
-                        ? "Windows"
-                        : state.platform === "darwin"
-                          ? "macOS + Wine"
-                          : "Linux + Wine"}
-                    </strong>
-                    <small>
-                      {state.native_game
-                        ? t("library.runsOnWindows")
-                        : t("library.wineRequired")}
-                    </small>
-                  </article>
-                  <article>
-                    <div className="tile-icon">
-                      <ShieldCheck size={19} />
+                    <div className="status-grid">
+                      <article>
+                        <div className="tile-icon">
+                          <Monitor size={19} />
+                        </div>
+                        <span>{t("library.gameEnvironment")}</span>
+                        <strong>
+                          {state.native_game
+                            ? "Windows"
+                            : state.platform === "darwin"
+                              ? "macOS + Wine"
+                              : "Linux + Wine"}
+                        </strong>
+                        <small>
+                          {state.native_game
+                            ? t("library.runsOnWindows")
+                            : t("library.wineRequired")}
+                        </small>
+                      </article>
+                      <article>
+                        <div className="tile-icon">
+                          <ShieldCheck size={19} />
+                        </div>
+                        <span>{t("account.stoveAccount")}</span>
+                        <strong>
+                          {state.connected
+                            ? t("account.sessionConnected")
+                            : t("account.connectionPending")}
+                        </strong>
+                        <button
+                          onClick={
+                            state.connected ? () => setPage("settings") : login
+                          }
+                        >
+                          {state.connected
+                            ? t("account.manage")
+                            : t("auth.signInWithQr")}
+                          <ArrowUpRight size={13} />
+                        </button>
+                      </article>
+                      <article>
+                        <div className="tile-icon">
+                          <RefreshCw size={19} />
+                        </div>
+                        <span>{t("library.installedVersion")}</span>
+                        <strong>
+                          {gs.game_installed
+                            ? t("common.versionValue", { version })
+                            : t("library.notInstalled")}
+                        </strong>
+                        <button
+                          disabled={operation}
+                          onClick={() => {
+                            setPage("downloads");
+                            if (state.connected) void callGame("check_updates");
+                          }}
+                        >
+                          {" "}
+                          {t("library.checkUpdates")} <ArrowUpRight size={13} />
+                        </button>
+                      </article>
                     </div>
-                    <span>{t("account.stoveAccount")}</span>
-                    <strong>
-                      {state.connected
-                        ? t("account.sessionConnected")
-                        : t("account.connectionPending")}
-                    </strong>
-                    <button
-                      onClick={
-                        state.connected ? () => setPage("settings") : login
-                      }
-                    >
-                      {state.connected
-                        ? t("account.manage")
-                        : t("auth.signInWithQr")}
-                      <ArrowUpRight size={13} />
-                    </button>
-                  </article>
-                  <article>
-                    <div className="tile-icon">
-                      <RefreshCw size={19} />
-                    </div>
-                    <span>{t("library.installedVersion")}</span>
-                    <strong>
-                      {state.game_installed
-                        ? t("common.versionValue", { version })
-                        : t("library.notInstalled")}
-                    </strong>
-                    <button
-                      disabled={operation}
-                      onClick={() => {
-                        setPage("downloads");
-                        if (state.connected) void call("check_updates");
-                      }}
-                    >
-                      {" "}
-                      {t("library.checkUpdates")} <ArrowUpRight size={13} />
-                    </button>
-                  </article>
-                </div>
+                  </>
+                )}
               </>
             ) : (
               <section
@@ -708,15 +812,14 @@ function App() {
                   <button
                     className="library-game-card"
                     key={game.id}
-                    onClick={() => setSelectedGame(game)}
+                    onClick={() => {
+                      setSelectedGame(game);
+                      setPickedId(game.id);
+                    }}
                   >
                     <img src={game.artwork} alt="" />
                     <div>
-                      <span>
-                        {state.game_installed
-                          ? t("library.installed")
-                          : t("library.availableToInstall")}
-                      </span>
+                      <span>{gameNote(game)}</span>
                       <h2>{game.title}</h2>
                       <p>{t("library.cardDescription")}</p>
                       <ChevronRight size={20} />
@@ -737,63 +840,73 @@ function App() {
                 className="outline"
                 disabled={operation}
                 onClick={
-                  state.connected ? () => void call("check_updates") : login
+                  state.connected ? () => void callGame("check_updates") : login
                 }
               >
                 <RefreshCw size={16} className={operation ? "spin" : ""} />{" "}
                 {t("updates.checkVersion")}{" "}
               </button>
             </div>
-            <section className="update-card" style={artStyle(engineGame)}>
-              <div className="update-art" />
-              <div className="update-info">
-                <span className="eyebrow">{engineGame.hero.join(" ")}</span>
-                <h2>
-                  {state.updates
-                    ? state.fresh_destination
-                      ? t("updates.readyToPrepare")
-                      : state.updates.update_available
-                        ? t("updates.updateAvailable")
-                        : t("updates.upToDate")
-                    : state.fresh_destination
-                      ? t("install.title", { game: engineGame.title })
-                      : t("updates.checkGameVersion")}
-                </h2>
-                <p>
-                  {state.updates
-                    ? t("updates.installedPublished", {
-                        installed: version,
-                        published: state.updates.published_version,
-                      })
-                    : t("updates.connectToCheckPublished")}
-                </p>
-                <div className="update-actions">
-                  <button
-                    className="primary"
-                    disabled={operation}
-                    onClick={
-                      state.connected ? () => void call("prepare") : login
-                    }
-                  >
-                    <Download size={16} />
-                    {!state.connected
-                      ? t("updates.signInToDownload")
-                      : state.resumable_download
-                        ? t("updates.resumeDownload")
-                        : state.fresh_destination
-                          ? t("updates.downloadInstall")
-                          : t("updates.prepareFiles")}
-                  </button>
-                  <button
-                    className="outline"
-                    disabled={operation || !state.game_installed}
-                    onClick={() => void call("verify")}
-                  >
-                    <ShieldCheck size={16} /> {t("updates.verifyInstall")}{" "}
-                  </button>
+            {installable.length > 1 && focus && (
+              <GamePicker
+                games={installable}
+                value={focus.id}
+                onChange={setPickedId}
+              />
+            )}
+            {focus && (
+              <section className="update-card" style={artStyle(focus)}>
+                <div className="update-art" />
+                <div className="update-info">
+                  <span className="eyebrow">{focus.hero.join(" ")}</span>
+                  <h2>
+                    {gs.updates
+                      ? gs.fresh_destination
+                        ? t("updates.readyToPrepare")
+                        : gs.updates.update_available
+                          ? t("updates.updateAvailable")
+                          : t("updates.upToDate")
+                      : gs.fresh_destination
+                        ? t("install.title", { game: focus.title })
+                        : t("updates.checkGameVersion")}
+                  </h2>
+                  <p>
+                    {gs.updates
+                      ? t("updates.installedPublished", {
+                          installed: version,
+                          published: gs.updates.published_version,
+                        })
+                      : t("updates.connectToCheckPublished")}
+                  </p>
+                  <div className="update-actions">
+                    <button
+                      className="primary"
+                      disabled={operation}
+                      onClick={
+                        state.connected ? () => void callGame("prepare") : login
+                      }
+                    >
+                      <Download size={16} />
+                      {!state.connected
+                        ? t("updates.signInToDownload")
+                        : gs.resumable_download
+                          ? t("updates.resumeDownload")
+                          : gs.fresh_destination
+                            ? t("updates.downloadInstall")
+                            : t("updates.prepareFiles")}
+                    </button>
+                    <button
+                      className="outline"
+                      disabled={operation || !gs.game_installed}
+                      onClick={() => void callGame("verify")}
+                    >
+                      <ShieldCheck size={16} />{" "}
+                      {t("updates.verifyInstall")}{" "}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            </section>
+              </section>
+            )}
             {state.job?.kind === "prepare" && state.job.running && (
               <section className="download-panel" aria-live="polite">
                 <div className="download-heading">
@@ -803,11 +916,21 @@ function App() {
                       : state.job.progress?.phase === "download"
                         ? t("updates.downloadingVerifying")
                         : t("updates.preparingDownload")}
+                    {!jobHere && jobGame && (
+                      <small>
+                        {" "}
+                        {t("library.jobOnGame", { game: jobGame.title })}
+                      </small>
+                    )}
                   </h3>
                   <button
                     className="outline"
                     disabled={busy || state.job.cancelling}
-                    onClick={() => void call("cancel_download")}
+                    onClick={() =>
+                      void call("cancel_download", {
+                        game_id: state.job?.game_id,
+                      })
+                    }
                   >
                     {" "}
                     {t("common.cancel")}{" "}
@@ -852,46 +975,40 @@ function App() {
                 <small> {t("updates.downloadedFilesKept")} </small>
               </section>
             )}
-            {state.resumable_download &&
-              !state.job?.running &&
-              !state.prepared && (
-                <div className="info-box">
-                  <Download size={20} />
-                  <div>
-                    <strong>
-                      {t("updates.pendingDownloadVersion", {
-                        version: state.resumable_download.published_version,
-                      })}
-                    </strong>
-                    <p> {t("updates.resumeHint")} </p>
-                  </div>
+            {gs.resumable_download && !state.job?.running && !gs.prepared && (
+              <div className="info-box">
+                <Download size={20} />
+                <div>
+                  <strong>
+                    {t("updates.pendingDownloadVersion", {
+                      version: gs.resumable_download.published_version,
+                    })}
+                  </strong>
+                  <p> {t("updates.resumeHint")} </p>
                 </div>
-              )}
-            {state.prepared_summary && (
+              </div>
+            )}
+            {gs.prepared_summary && (
               <section className="review-panel">
                 <h3>
-                  {state.fresh_destination
+                  {gs.fresh_destination
                     ? t("updates.reviewNewInstall")
                     : t("updates.reviewBeforeApply")}
                 </h3>
                 <p>
-                  {state.fresh_destination
+                  {gs.fresh_destination
                     ? t("updates.newInstallSummary", {
-                        version: state.prepared_summary.published_version,
-                        count: formatNumber(
-                          state.prepared_summary.change_count,
-                        ),
+                        version: gs.prepared_summary.published_version,
+                        count: formatNumber(gs.prepared_summary.change_count),
                       })
                     : t("updates.versionChange", {
-                        installed: state.prepared_summary.installed_version,
-                        published: state.prepared_summary.published_version,
-                        count: formatNumber(
-                          state.prepared_summary.change_count,
-                        ),
+                        installed: gs.prepared_summary.installed_version,
+                        published: gs.prepared_summary.published_version,
+                        count: formatNumber(gs.prepared_summary.change_count),
                       })}
                 </p>
                 <ul>
-                  {state.prepared_summary.changes.map((x) => (
+                  {gs.prepared_summary.changes.map((x) => (
                     <li key={x.path}>
                       <span>{labelFor("updates.action", x.action)}</span>
                       <code>{x.path}</code>
@@ -900,25 +1017,25 @@ function App() {
                 </ul>
                 <button
                   className="primary"
-                  disabled={operation || running || !!state.recovery_needed}
-                  onClick={() => void call("apply_update")}
+                  disabled={operation || running || !!gs.recovery_needed}
+                  onClick={() => void callGame("apply_update")}
                 >
                   <ShieldCheck size={16} />
-                  {state.fresh_destination
+                  {gs.fresh_destination
                     ? t("install.installGame")
                     : t("updates.apply")}
                 </button>
                 {running && <small>{t("updates.closeGameToApply")}</small>}
               </section>
             )}
-            {state.recovery_needed && (
+            {gs.recovery_needed && (
               <section className="review-panel recovery">
                 <h3>{t("updates.operationNeedsRecovery")}</h3>
                 <p> {t("updates.recoveryDescription")} </p>
                 <button
                   className="outline"
                   disabled={operation || running}
-                  onClick={() => void call("recover_update")}
+                  onClick={() => void callGame("recover_update")}
                 >
                   {" "}
                   {t("updates.recoverInstall")}{" "}
@@ -929,7 +1046,7 @@ function App() {
               <div className="job-icon">
                 {state.job?.running ? (
                   <LoaderCircle className="spin" />
-                ) : state.job?.error ? (
+                ) : panelJob?.error ? (
                   <AlertCircle />
                 ) : (
                   <CheckCircle2 />
@@ -939,39 +1056,42 @@ function App() {
                 <h3>
                   {state.job?.running
                     ? t("updates.operationInProgress")
-                    : state.job?.error
+                    : panelJob?.error
                       ? t("updates.result.failed")
-                      : state.job?.result?.cancelled === true
+                      : panelJob?.result?.cancelled === true
                         ? t("updates.downloadCancelled")
-                        : state.prepared
+                        : gs.prepared
                           ? t("updates.result.prepared")
-                          : state.job?.result
+                          : panelJob?.result
                             ? t("updates.checkCompleted")
                             : t("updates.securePreparation")}
                 </h3>
                 <p>
-                  {localize(state.job?.error) ||
-                    (state.job?.result?.installed === true
+                  {(state.job?.running && !jobHere && jobGame
+                    ? t("library.jobOnGame", { game: jobGame.title })
+                    : "") ||
+                    localize(panelJob?.error) ||
+                    (panelJob?.result?.installed === true
                       ? t("updates.result.published")
-                      : state.job?.result?.cancelled === true
+                      : panelJob?.result?.cancelled === true
                         ? t("updates.result.cancelledResumable")
-                        : state.job?.result?.applied === true
+                        : panelJob?.result?.applied === true
                           ? t("updates.result.applied")
-                          : state.job?.result?.recovered === true
+                          : panelJob?.result?.recovered === true
                             ? t("updates.result.recovered")
-                            : state.job?.result?.matching !== undefined
+                            : panelJob?.result?.matching !== undefined
                               ? t("updates.verifyResult", {
                                   matching: formatNumber(
-                                    Number(state.job.result.matching),
+                                    Number(panelJob.result.matching),
                                   ),
                                   files: formatNumber(
-                                    Number(state.job.result.files),
+                                    Number(panelJob.result.files),
                                   ),
                                 })
-                              : state.job?.result?.staged_packages !== undefined
+                              : panelJob?.result?.staged_packages !== undefined
                                 ? t("updates.preparedPackages", {
                                     count: formatNumber(
-                                      Number(state.job.result.staged_packages),
+                                      Number(panelJob.result.staged_packages),
                                     ),
                                   })
                                 : t("updates.filesVerifiedBeforeModify"))}
@@ -1042,7 +1162,7 @@ function App() {
                 <input
                   type="checkbox"
                   checked={!!state.remember_session}
-                  disabled={operation || running}
+                  disabled={operation || anyRunning}
                   onChange={(event) =>
                     void call("account_settings", {
                       remember_session: event.target.checked,
@@ -1059,7 +1179,7 @@ function App() {
                 {state.remember_session && !state.connected && (
                   <button
                     className="outline"
-                    disabled={operation || running}
+                    disabled={operation || anyRunning}
                     onClick={() =>
                       void call("restore_session", { retry: true })
                     }
@@ -1069,7 +1189,7 @@ function App() {
                 )}
                 <button
                   className="outline"
-                  disabled={operation || running}
+                  disabled={operation || anyRunning}
                   onClick={state.connected ? () => void call("logout") : login}
                 >
                   {state.connected ? (
@@ -1102,27 +1222,118 @@ function App() {
                 )}
               </section>
             )}
+            {focus && (
+              <section className="settings-card game-settings">
+                <div className="settings-title">
+                  <Settings size={20} />
+                  <div>
+                    <h3>
+                      {t("settings.gameSettingsTitle", { game: focus.title })}
+                    </h3>
+                    <p>
+                      {t("settings.gameSettingsDescription", {
+                        game: focus.title,
+                      })}
+                    </p>
+                  </div>
+                </div>
+                {installable.length > 1 && (
+                  <GamePicker
+                    games={installable}
+                    value={focus.id}
+                    onChange={setPickedId}
+                  />
+                )}
+                {!state.native_game && (
+                  <>
+                    <label>
+                      {t("settings.wineVersion")}
+                      <select
+                        className="runner-select"
+                        value={gameRunner}
+                        onChange={(e) => setGameRunner(e.target.value)}
+                      >
+                        <option value="">
+                          {t("settings.useDefaultRunner")}
+                        </option>
+                        {gameRunner &&
+                          !state.runners?.some(
+                            (p) => p.path === gameRunner,
+                          ) && <option value={gameRunner}>{gameRunner}</option>}
+                        {state.runners?.map((p) => (
+                          <option key={p.path} value={p.path}>
+                            {p.kind === "proton"
+                              ? `Proton · ${p.name}`
+                              : `Wine · ${p.name}`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="remember-session">
+                      <input
+                        type="checkbox"
+                        checked={gameEnvDefault}
+                        onChange={(e) => setGameEnvDefault(e.target.checked)}
+                      />
+                      <span className="remember-control" aria-hidden="true">
+                        <Check size={12} strokeWidth={2.5} />
+                      </span>
+                      <span>{t("settings.useDefaultEnv")}</span>
+                    </label>
+                    {!gameEnvDefault && (
+                      <label>
+                        {t("settings.envVariables")}
+                        <textarea
+                          value={gameEnv}
+                          onChange={(e) => setGameEnv(e.target.value)}
+                          spellCheck={false}
+                          rows={3}
+                          placeholder="__GLX_VENDOR_LIBRARY_NAME=mesa"
+                        />
+                        <small>{t("settings.envOnePerLine")}</small>
+                      </label>
+                    )}
+                    <div className="settings-footer">
+                      <button
+                        className="outline"
+                        disabled={operation || running}
+                        onClick={() =>
+                          void callGame("settings", {
+                            overrides: {
+                              runner: gameRunner || null,
+                              env: gameEnvDefault ? null : gameEnv,
+                            },
+                          })
+                        }
+                      >
+                        {t("settings.save")}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </section>
+            )}
             <section className="settings-card">
               <div className="settings-title">
                 <Folder size={20} />
                 <div>
                   <h3>{t("settings.gameLocation")}</h3>
                   <p>
-                    {state.game_installed
+                    {gs.game_installed
                       ? t("settings.selectedInstallation")
                       : t("settings.prepareOrSelectInstall")}
                   </p>
                 </div>
               </div>
               <code className="installation-path">
-                {state.game_directory || t("settings.gameNotInstalled")}
+                {gs.game_directory || t("settings.gameNotInstalled")}
               </code>
               <button
                 className="outline"
-                disabled={operation || running}
+                disabled={operation || anyRunning}
                 onClick={() => setSetup(true)}
               >
-                {state.game_installed
+                {gs.game_installed
                   ? t("install.installElsewhere")
                   : t("install.installGame")}
               </button>
@@ -1187,11 +1398,9 @@ function App() {
                 </p>
                 <button
                   className="primary"
-                  disabled={
-                    operation || state.connected || running || !newPrefix
-                  }
+                  disabled={operation || anyRunning || !newPrefix}
                   onClick={() =>
-                    void call("bootstrap", { prefix: newPrefix, runner })
+                    void callGame("bootstrap", { prefix: newPrefix, runner })
                   }
                 >
                   {state.job?.kind === "bootstrap" && state.job.running ? (
@@ -1232,27 +1441,25 @@ function App() {
                 <button
                   className="primary"
                   disabled={operation || running || !state.runtime_prefix}
-                  onClick={() => void call("prepare_dependencies")}
+                  onClick={() => void callGame("prepare_dependencies")}
                 >
-                  {state.job?.kind === "prepare_dependencies" &&
-                  state.job.running ? (
+                  {depJob?.running ? (
                     <LoaderCircle className="spin" size={16} />
                   ) : (
                     <ShieldCheck size={16} />
                   )}{" "}
                   {t("runtime.prepareDependencies")}{" "}
                 </button>
-                {state.job?.kind === "prepare_dependencies" && (
+                {depJob && (
                   <p role="status">
-                    {state.job.running
-                      ? localize(state.job.detail) ||
+                    {depJob.running
+                      ? localize(depJob.detail) ||
                         t("runtime.checkingDependencies")
-                      : localize(state.job.error) ||
-                        (state.job.result?.runtime_ready
+                      : localize(depJob.error) ||
+                        (depJob.result?.runtime_ready
                           ? t("runtime.prepared", {
-                              runtime: state.job.result.runtime_version
-                                ? " · WebView2 " +
-                                  state.job.result.runtime_version
+                              runtime: depJob.result.runtime_version
+                                ? " · WebView2 " + depJob.result.runtime_version
                                 : "",
                             })
                           : "")}
@@ -1328,11 +1535,13 @@ function App() {
                   </label>
                 )}
                 <div className="settings-footer">
-                  <span> {t("errors.settings.disconnectBeforePaths")} </span>
+                  <span> {t("errors.settings.closeGameBeforePaths")} </span>
                   <button
                     className="primary"
-                    disabled={operation || state.connected || running}
-                    onClick={() => void call("settings", { root, runner, env })}
+                    disabled={operation || anyRunning}
+                    onClick={() =>
+                      void callGame("settings", { root, runner, env })
+                    }
                   >
                     {" "}
                     {t("settings.save")}{" "}
@@ -1368,9 +1577,9 @@ function App() {
                 <p> {t("settings.newInstallationDescription")} </p>
                 <button
                   className="primary"
-                  disabled={operation || state.connected || running || !newRoot}
+                  disabled={operation || anyRunning || !newRoot}
                   onClick={() =>
-                    void call("new_installation", { root: newRoot, runner })
+                    void callGame("new_installation", { root: newRoot, runner })
                   }
                 >
                   {" "}
@@ -1388,9 +1597,9 @@ function App() {
               </div>
               <p> {t("uninstall.keepsLibrary")} </p>
               <code className="installation-path">
-                {state.game_directory || t("settings.noInstallSelected")}
+                {gs.game_directory || t("settings.noInstallSelected")}
               </code>
-              {uninstallTarget && uninstallTarget === state.game_directory ? (
+              {uninstallTarget && uninstallTarget === gs.game_directory ? (
                 <div className="uninstall-review">
                   <p> {t("uninstall.confirmQuestion")} </p>
                   <div className="uninstall-actions">
@@ -1408,12 +1617,12 @@ function App() {
                         operation ||
                         running ||
                         state.connected ||
-                        !!state.prepared ||
-                        !!state.recovery_needed ||
-                        !state.game_installed
+                        !!gs.prepared ||
+                        !!gs.recovery_needed ||
+                        !gs.game_installed
                       }
                       onClick={() => {
-                        void call("uninstall", {
+                        void callGame("uninstall", {
                           path: uninstallTarget,
                           confirmed: true,
                         });
@@ -1431,14 +1640,12 @@ function App() {
                     operation ||
                     running ||
                     state.connected ||
-                    !!state.prepared ||
-                    !!state.recovery_needed ||
-                    !state.game_installed ||
-                    !state.game_directory
+                    !!gs.prepared ||
+                    !!gs.recovery_needed ||
+                    !gs.game_installed ||
+                    !gs.game_directory
                   }
-                  onClick={() =>
-                    setUninstallTarget(state.game_directory || null)
-                  }
+                  onClick={() => setUninstallTarget(gs.game_directory || null)}
                 >
                   <Trash2 size={16} /> {t("settings.uninstallGame")}{" "}
                 </button>
@@ -1446,15 +1653,15 @@ function App() {
               {(running || state.connected) && (
                 <p> {t("errors.uninstall.closeGameAndDisconnect")} </p>
               )}
-              {(state.prepared || state.recovery_needed) && (
+              {(gs.prepared || gs.recovery_needed) && (
                 <p> {t("errors.uninstall.finishPendingUpdate")} </p>
               )}
-              {state.job?.kind === "uninstall" && (
+              {uninstallJob && (
                 <p role="status">
-                  {state.job.running
+                  {uninstallJob.running
                     ? t("uninstall.sendingToTrash")
-                    : localize(state.job.error) ||
-                      (state.job.result?.uninstalled
+                    : localize(uninstallJob.error) ||
+                      (uninstallJob.result?.uninstalled
                         ? t("uninstall.result.done")
                         : "")}
                 </p>
@@ -1547,11 +1754,11 @@ function App() {
               <Download size={26} />
             </span>
             <h2 id="setup-title">
-              {t("install.title", { game: engineGame.title })}
+              {t("install.title", { game: focus?.title ?? "" })}
             </h2>
             <p id="setup-description">
               {" "}
-              {t("install.setupDescription", { game: engineGame.title })}{" "}
+              {t("install.setupDescription", { game: focus?.title ?? "" })}{" "}
             </p>
             <ol className="setup-steps">
               <li>{t("install.prepareLocation")}</li>
@@ -1578,9 +1785,6 @@ function App() {
             {!state.native_game && (
               <p className="setup-note"> {t("settings.wineRequiredHint")} </p>
             )}
-            {state.connected && (
-              <p className="setup-note"> {t("install.signOutFirst")} </p>
-            )}
             {(error ||
               (state.job?.kind === "bootstrap" && state.job.error)) && (
               <p className="setup-error" role="alert">
@@ -1589,12 +1793,13 @@ function App() {
             )}
             <button
               className="primary"
-              disabled={
-                operation || running || state.connected || !newPrefix.trim()
-              }
+              disabled={operation || anyRunning || !newPrefix.trim()}
               onClick={() => {
                 setupRequested.current = true;
-                void call("bootstrap", { prefix: newPrefix.trim(), runner });
+                void callGame("bootstrap", {
+                  prefix: newPrefix.trim(),
+                  runner,
+                });
               }}
             >
               {operation ? (

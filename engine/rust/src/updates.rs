@@ -5,8 +5,7 @@ use crate::{
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::path::Path;
-pub fn installed(i: Option<&Installation>) -> Result<Value> {
-    let game = i.map_or(crate::games::primary(), |i| i.game);
+pub fn installed(game: &Game, i: Option<&Installation>) -> Result<Value> {
     let mut value = json!({"game_id":game.stove_id,"distribution_version":null,"tracked_files":null,"tracked_bytes":null,"remote_checked":false,"update_available":null});
     let Some(i) = i else {
         return Ok(value);
@@ -105,14 +104,14 @@ pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
         return transaction::fresh(i, folder, &raw, version, &receipt);
     }
     require(
-        installed(Some(i))?["distribution_version"] == receipt["distribution_version"],
+        installed(i.game, Some(i))?["distribution_version"] == receipt["distribution_version"],
         "errors.updates.installedVersionChanged",
     )?;
     let mut tx = transaction::Transaction::new(i.game, &i.game_dir(), folder)?;
     tx.apply(&raw, version, &receipt, Some(i), |_| Ok(()))?;
     let archive = tx.finalize()?;
     Ok(
-        json!({"applied":true,"version":installed(Some(i))?["distribution_version"],"backup_directory":archive}),
+        json!({"applied":true,"version":installed(i.game, Some(i))?["distribution_version"],"backup_directory":archive}),
     )
 }
 pub fn recover(i: &Installation) -> Result<Value> {
@@ -124,7 +123,7 @@ pub fn recover(i: &Installation) -> Result<Value> {
     }
     let archive = tx.finalize()?;
     Ok(
-        json!({"recovered":true,"version":installed(Some(i))?["distribution_version"],"backup_directory":archive}),
+        json!({"recovered":true,"version":installed(i.game, Some(i))?["distribution_version"],"backup_directory":archive}),
     )
 }
 pub fn inventory_schema(connection: &Connection) -> Result<()> {

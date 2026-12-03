@@ -19,7 +19,16 @@ fn run() -> Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("--inspect-plan") {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
-        require(args.len() == 3, "errors.request.invalidArguments")?;
+        // <game dir> <manifest> <version> [game id]; the game defaults to the first catalog game.
+        require(
+            args.len() == 3 || args.len() == 4,
+            "errors.request.invalidArguments",
+        )?;
+        let game = match args.get(3) {
+            Some(id) => ember_engine::games::get(&id.to_string_lossy())
+                .ok_or_else(|| Error::new("errors.games.unknown"))?,
+            None => ember_engine::games::primary(),
+        };
         let version = args[2]
             .to_string_lossy()
             .parse::<u64>()
@@ -28,12 +37,8 @@ fn run() -> Result<()> {
             std::path::Path::new(&args[1]),
             ember_engine::manifest::LIMIT,
         )?;
-        let plan = ember_engine::manifest::plan(
-            ember_engine::games::primary(),
-            std::path::Path::new(&args[0]),
-            &raw,
-            version,
-        )?;
+        let plan =
+            ember_engine::manifest::plan(game, std::path::Path::new(&args[0]), &raw, version)?;
         println!("{}", plan);
         return Ok(());
     }

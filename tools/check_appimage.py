@@ -40,7 +40,7 @@ def check(image, desktop=False):
         if result.returncode:
             raise RuntimeError('Extracted private engine failed to start')
         responses = [json.loads(line) for line in result.stdout.splitlines()]
-        if len(responses) != 2 or responses[0]['connected'] or responses[0]['game_installed']:
+        if len(responses) != 2 or responses[0]['connected'] or any(game['game_installed'] for game in responses[0]['games'].values()):
             raise RuntimeError('Unexpected isolated engine state')
         if (temporary / 'absent-library').exists():
             raise RuntimeError('Smoke check created a game library')

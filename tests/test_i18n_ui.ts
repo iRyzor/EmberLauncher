@@ -80,7 +80,8 @@ test("live language switching preserves game controls, errors and news filter id
       `
       export const actions=[];
       export const payloads=[];
-      let snapshot={phase:'ready',detail:{key:'state.accountConnected'},connected:true,version:55,prepared:false,root:'/library/Smilegate',runner:'wine',game_installed:true,game_running:true,error:{key:'errors.engine.operationInProgress'}};
+      const game={version:55,prepared:false,game_installed:true,game_running:true,runner:'wine',env:''};
+      let snapshot={phase:'ready',detail:{key:'state.accountConnected'},connected:true,root:'/library/Smilegate',runner:'wine',games:{'chaos-zero-nightmare':game},error:{key:'errors.engine.operationInProgress'}};
       export function setSnapshot(value) {snapshot=value;}
       export function messageOf(error,fallback) {return error&&typeof error.key==='string'?error:{key:fallback};}
       export async function request(action,payload) {
@@ -173,12 +174,18 @@ test("live language switching preserves game controls, errors and news filter id
       phase: "signed_out",
       detail: { key: "auth.connectToPlay" },
       connected: false,
-      version: 55,
-      prepared: false,
       root: "/library/Smilegate",
       runner: "wine",
-      game_installed: true,
-      game_running: false,
+      games: {
+        "chaos-zero-nightmare": {
+          version: 55,
+          prepared: false,
+          game_installed: true,
+          game_running: false,
+          runner: "wine",
+          env: "",
+        },
+      },
       remember_session: true,
       country: "DO",
     });
@@ -228,12 +235,18 @@ test("live language switching preserves game controls, errors and news filter id
       phase: "signed_out",
       detail: { key: "auth.connectToPlay" },
       connected: false,
-      version: 55,
-      prepared: false,
       root: "/library/Smilegate",
       runner: "wine",
-      game_installed: true,
-      game_running: false,
+      games: {
+        "chaos-zero-nightmare": {
+          version: 55,
+          prepared: false,
+          game_installed: true,
+          game_running: false,
+          runner: "wine",
+          env: "",
+        },
+      },
       remember_session: false,
       country: "",
     });
@@ -247,6 +260,36 @@ test("live language switching preserves game controls, errors and news filter id
     assert.equal(
       actions.filter((a: string) => a === "restore_session").length,
       1,
+    );
+    // Game actions always say which game they are for.
+    setSnapshot({
+      phase: "ready",
+      detail: { key: "state.accountConnected" },
+      connected: true,
+      root: "/library/Smilegate",
+      runner: "wine",
+      games: {
+        "chaos-zero-nightmare": {
+          version: 55,
+          prepared: false,
+          game_installed: true,
+          game_running: false,
+          runner: "wine",
+          env: "",
+        },
+      },
+    });
+    await act(async () =>
+      root.render(React.createElement(App, { key: "connected" })),
+    );
+    await click(".game-nav");
+    await click(".play");
+    assert.ok(
+      payloads.some(
+        (p: { action: string; payload?: { game_id?: string } }) =>
+          p.action === "launch" &&
+          p.payload?.game_id === "chaos-zero-nightmare",
+      ),
     );
   } finally {
     await act(async () => root.unmount());

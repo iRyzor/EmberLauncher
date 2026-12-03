@@ -41,16 +41,23 @@ class RustEngineTests(unittest.TestCase):
     def test_missing_library_unknown_action_and_shutdown(self):
         with tempfile.TemporaryDirectory() as folder:
             absent=Path(folder)/'missing-library'
-            states=self.rpc(folder,absent,[{'action':'state'},{'action':'unknown'}, {'action':'launch'},{'action':'shutdown'}])
+            states=self.rpc(folder,absent,[{'action':'state'},{'action':'unknown'}, {'action':'launch','payload':{'game_id':GAME['id']}},{'action':'shutdown'}])
             self.assertEqual(len(states),4)
             for state in states[:3]:
                 self.assertFalse(state['connected'])
-                self.assertFalse(state['game_installed'])
-                self.assertFalse(state['game_running'])
+                self.assertFalse(state['games'][GAME['id']]['game_installed'])
+                self.assertFalse(state['games'][GAME['id']]['game_running'])
+                self.assertNotIn('game_installed',state)
                 self.assertEqual(state['platform'],sys.platform)
             self.assertEqual(states[1]['error'],{'key':'errors.engine.operationUnavailable','params':{}})
             self.assertEqual(states[-1],{'closed':True})
             self.assertFalse(absent.exists())
+
+    def test_game_actions_require_a_known_game_id(self):
+        with tempfile.TemporaryDirectory() as folder:
+            states=self.rpc(folder,Path(folder)/'missing-library',[{'action':'launch'},{'action':'prepare','payload':{'game_id':'nope'}},{'action':'shutdown'}])
+            for state in states[:2]:
+                self.assertEqual(state['error'],{'key':'errors.games.unknown','params':{}})
 
     def test_fresh_selection_persists_settings_without_creating_game(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -59,9 +66,9 @@ class RustEngineTests(unittest.TestCase):
             (prefix/'system.reg').write_text('synthetic prefix')
             root=prefix/'drive_c/Smilegate'
             runner='native' if sys.platform=='win32' else sys.executable
-            states=self.rpc(folder,root,[{'action':'new_installation','payload':{'root':str(root),'runner':runner}}, {'action':'shutdown'}])
+            states=self.rpc(folder,root,[{'action':'new_installation','payload':{'root':str(root),'runner':runner,'game_id':GAME['id']}}, {'action':'shutdown'}])
             self.assertNotIn('error',states[0])
-            self.assertTrue(states[0]['fresh_destination'])
+            self.assertTrue(states[0]['games'][GAME['id']]['fresh_destination'])
             self.assertFalse((root/'Games'/GAME['install']['folder']).exists())
             saved=json.loads((Path(folder)/'config/settings.json').read_text())
             self.assertEqual(Path(saved['root']).resolve(),root.resolve())

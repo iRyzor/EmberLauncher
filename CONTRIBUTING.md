@@ -50,4 +50,6 @@ Needs research per game, not just data:
 - `sdk_supported` and `sdk_fresh_install` are SDK hashes that must be vetted against the real files before they are added; an unknown SDK is refused on purpose.
 - The `cdn` host and the manifest and package layout must be confirmed from real traffic.
 
+How the engine handles several games: every catalog game with an `install` section gets its own state (installation, versions, prepared update, running process) under `games.<id>` in the `state` snapshot, while the STOVE account, the Wine root and the single heavy job slot are shared. All game-scoped RPC actions (`launch`, `stop_game`, `check_updates`, `prepare`, `apply_update`, `verify`, `uninstall`, `settings`, ...) require `payload.game_id`; the job in the snapshot carries the `game_id` it works on. A game can have its own Wine runner and environment in `settings.json` (`games.<id>.runner` and `games.<id>.env`); otherwise the general values apply.
+
 Run `cargo test` for the engine, native protocol and shell crates, and `npm run test:ui`; the catalog validation test checks ids, hosts, paths, hashes, news URLs and locale keys.

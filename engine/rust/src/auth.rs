@@ -169,6 +169,10 @@ fn profile_path(root: &Path) -> PathBuf {
         &fs::sha(bytes.as_bytes())[..16]
     ))
 }
+/// Whether this root already has its own protocol profile saved.
+pub fn has_profile(installation: &Installation) -> bool {
+    profile_path(&installation.root).exists()
+}
 pub fn profile(installation: &Installation) -> Result<Profile> {
     let path = profile_path(&installation.root);
     let value = if path.exists() {

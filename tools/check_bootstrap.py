@@ -23,7 +23,8 @@ with tempfile.TemporaryDirectory(prefix="ember-bootstrap-check-") as folder:
         job = state.get("job")
         assert job and not job["running"] and not job.get("error"), job
         assert job["result"]["prefix_created"]
-        assert state["fresh_destination"] and not state["game_installed"]
+        game = next(iter(state["games"].values()))
+        assert game["fresh_destination"] and not game["game_installed"]
         assert (prefix/"system.reg").is_file()
         assert not (prefix/"drive_c/Smilegate/STOVE").exists()
         profile = next((temporary/"config/ember-launcher").glob("protocol-*.json"))

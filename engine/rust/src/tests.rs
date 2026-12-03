@@ -12,6 +12,15 @@ use std::{
 fn czn() -> &'static games::Game {
     games::primary()
 }
+fn gid() -> &'static str {
+    czn().id.as_str()
+}
+fn ctx() -> serde_json::Value {
+    json!({"game_id":gid()})
+}
+fn game(e: &mut engine::Engine) -> &mut engine::GameState {
+    e.games.get_mut(gid()).unwrap()
+}
 fn cdn() -> &'static str {
     &czn().install.as_ref().unwrap().cdn
 }
@@ -270,7 +279,7 @@ fn metadata_commit_preserves_public_fields_and_schema() {
     tx.apply(&f.raw, 55, &f.receipt, Some(&f.i), |_| Ok(()))
         .unwrap();
     tx.finalize().unwrap();
-    let state = updates::installed(Some(&f.i)).unwrap();
+    let state = updates::installed(f.i.game, Some(&f.i)).unwrap();
     assert_eq!(state["distribution_version"], 55);
     assert_eq!(state["tracked_files"], 1);
     assert_eq!(state["tracked_bytes"], 3);
@@ -297,7 +306,7 @@ fn metadata_failure_rolls_back_database_and_version() {
         })
         .is_err());
     assert_eq!(
-        updates::installed(Some(&f.i)).unwrap()["distribution_version"],
+        updates::installed(f.i.game, Some(&f.i)).unwrap()["distribution_version"],
         54
     );
     assert_eq!(
@@ -353,7 +362,7 @@ fn fresh_install_off_tree_complete_metadata() {
     .unwrap();
     assert_eq!(result["verified_files"], 3);
     assert_eq!(
-        updates::installed(Some(&f.i)).unwrap()["distribution_version"],
+        updates::installed(f.i.game, Some(&f.i)).unwrap()["distribution_version"],
         55
     );
     assert!(f.i.executable().is_ok());
@@ -556,12 +565,6 @@ fn rpc_snapshot_never_exposes_session_or_challenge() {
         assert!(!raw.contains(secret));
     }
     assert_eq!(state["connected"], true);
-    assert!(engine::Engine::dispatch(
-        &shared,
-        "settings",
-        &json!({"root":f.i.root,"runner":"wine"})
-    )["error"]["key"]
-        .is_string());
     let shutdown = engine::Engine::dispatch(&shared, "shutdown", &json!({}));
     assert_eq!(shutdown["closed"], true);
     assert!(shared.lock().unwrap().session.is_none());
@@ -578,7 +581,7 @@ fn rpc_unknown_action_and_no_session_have_no_effect() {
     let state = engine::Engine::dispatch(&shared, "unknown", &json!({}));
     assert_eq!(state["error"]["key"], "errors.engine.operationUnavailable");
     assert_eq!(
-        engine::Engine::dispatch(&shared, "launch", &json!({}))["connected"],
+        engine::Engine::dispatch(&shared, "launch", &ctx())["connected"],
         false
     );
     assert!(!f.i.game_dir().join("bin/data.txt").exists());
@@ -632,6 +635,17 @@ fn wait_job(shared: &engine::Shared) -> serde_json::Value {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+fn wait_stop(shared: &engine::Shared) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let state = engine::Engine::dispatch(shared, "state", &json!({}));
+        if state["games"][gid()]["stop"]["running"] != true {
+            return state;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
 #[test]
 fn rpc_background_version_rotation_and_privacy() {
     let f = fixture();
@@ -665,7 +679,7 @@ fn rpc_background_version_rotation_and_privacy() {
             json!({"access_token":"PRIVATE_OLD","refresh_token":"PRIVATE_OLD_REFRESH","member_no":"123"}),
         ));
     }
-    assert!(engine::Engine::dispatch(&shared, "check_updates", &json!({}))["error"].is_null());
+    assert!(engine::Engine::dispatch(&shared, "check_updates", &ctx())["error"].is_null());
     let state = wait_job(&shared);
     assert_eq!(state["job"]["result"]["published_version"], 55);
     assert_eq!(count.load(Ordering::Relaxed), 2);
@@ -695,13 +709,13 @@ fn rpc_expired_refresh_preserves_open_game_control() {
         e.session = Some(auth::Session(
             json!({"access_token":"test","refresh_token":"test"}),
         ));
-        e.launcher = Some(launch::Launcher::testing());
+        game(&mut e).launcher = Some(launch::Launcher::testing());
     }
     engine::Engine::dispatch(&shared, "renew_session", &json!({}));
     let state = wait_job(&shared);
     assert_eq!(state["reauth_required"], true);
     assert_eq!(state["connected"], false);
-    assert!(shared.lock().unwrap().launcher.is_some());
+    assert!(game(&mut shared.lock().unwrap()).launcher.is_some());
     *install::TEST_LOCATION.lock().unwrap() = None;
 }
 #[test]
@@ -713,12 +727,12 @@ fn rpc_apply_update_background_commits_and_clears_prepared() {
         Some(f.i.root.clone()),
         f.temp.path().join("helper"),
     )));
-    shared.lock().unwrap().prepared = Some(f.work.clone());
-    engine::Engine::dispatch(&shared, "apply_update", &json!({}));
+    game(&mut shared.lock().unwrap()).prepared = Some(f.work.clone());
+    engine::Engine::dispatch(&shared, "apply_update", &ctx());
     let state = wait_job(&shared);
     assert!(state["job"]["error"].is_null());
-    assert_eq!(state["version"], 55);
-    assert_eq!(state["prepared"], false);
+    assert_eq!(state["games"][gid()]["version"], 55);
+    assert_eq!(state["games"][gid()]["prepared"], false);
     assert_eq!(state["job"]["result"]["applied"], true);
     *install::TEST_LOCATION.lock().unwrap() = None;
 }
@@ -746,14 +760,14 @@ fn rpc_stop_retains_button_and_only_closes_owned_child() {
     tracker.seen = true;
     {
         let mut e = shared.lock().unwrap();
-        e.tracker = Some(tracker);
-        e.launcher = Some(launch::Launcher::testing());
+        game(&mut e).tracker = Some(tracker);
+        game(&mut e).launcher = Some(launch::Launcher::testing());
     }
-    let started = engine::Engine::dispatch(&shared, "stop_game", &json!({}));
-    assert_eq!(started["game_running"], true);
-    let state = wait_job(&shared);
-    assert_eq!(state["job"]["result"]["closed"], true);
-    assert_eq!(state["game_running"], false);
+    let started = engine::Engine::dispatch(&shared, "stop_game", &ctx());
+    assert_eq!(started["games"][gid()]["game_running"], true);
+    let state = wait_stop(&shared);
+    assert_eq!(state["games"][gid()]["stop"]["result"]["closed"], true);
+    assert_eq!(state["games"][gid()]["game_running"], false);
     assert!(!child.wait().unwrap().success());
     assert!(other.try_wait().unwrap().is_none());
     let _ = other.kill();
@@ -1181,4 +1195,438 @@ fn a_second_game_gets_its_own_paths_hosts_and_identity() {
         .install()
         .unwrap()
         .sdk_supported(&czn().install.as_ref().unwrap().sdk_fresh_install));
+}
+
+// ---- Multiple games on one root ----
+
+fn synthetic_b() -> &'static games::Game {
+    synthetic(SYNTHETIC_INSTALL)
+}
+fn bid() -> &'static str {
+    synthetic_b().id.as_str()
+}
+/// The first game (installed, with update metadata) and a second one that is fresh on the same root.
+fn two_games() -> (Fixture, engine::Shared) {
+    let f = fixture();
+    metadata(&f);
+    let bin = f.i.game_dir().join("bin");
+    std::fs::write(bin.join("ucldr_chaoszeronightmare_gl_loader_x64.exe"), b"x").unwrap();
+    *install::TEST_LOCATION.lock().unwrap() = Some(f.temp.path().join("private"));
+    let shared = Arc::new(Mutex::new(engine::Engine::with_games(
+        Some(f.i.root.clone()),
+        f.temp.path().join("helper"),
+        vec![czn(), synthetic_b()],
+    )));
+    (f, shared)
+}
+fn connect(shared: &engine::Shared) {
+    shared.lock().unwrap().session = Some(auth::Session(
+        json!({"access_token":"PRIVATE_ACCESS","refresh_token":"PRIVATE_REFRESH","member_no":"123"}),
+    ));
+}
+fn error_key(state: &serde_json::Value) -> &str {
+    state["error"]["key"].as_str().unwrap_or("")
+}
+
+#[test]
+fn two_games_on_one_root_report_installed_and_fresh() {
+    let (f, shared) = two_games();
+    let state = engine::Engine::dispatch(&shared, "state", &json!({}));
+    let games = state["games"].as_object().unwrap();
+    assert_eq!(games.len(), 2);
+    let (a, b) = (&state["games"][gid()], &state["games"][bid()]);
+    assert_eq!(a["game_installed"], true);
+    assert_eq!(a["fresh_destination"], false);
+    assert_eq!(a["version"], 54);
+    assert_eq!(b["game_installed"], false);
+    assert_eq!(b["fresh_destination"], true);
+    assert_eq!(b["version"], serde_json::Value::Null);
+    assert_eq!(
+        b["game_directory"].as_str().unwrap(),
+        f.i.root.join("Games/SyntheticGame").to_string_lossy()
+    );
+    // Per-game fields no longer live at the top level.
+    for key in [
+        "version",
+        "game_installed",
+        "game_running",
+        "prepared",
+        "updates",
+    ] {
+        assert!(state.get(key).is_none(), "{key}");
+    }
+    assert_eq!(state["job"], serde_json::Value::Null);
+    assert_eq!(state["root"].as_str().unwrap(), f.i.root.to_string_lossy());
+    // Both games share the prefix and the root.
+    let e = shared.lock().unwrap();
+    let (ia, ib) = (
+        e.games[gid()].installation.as_ref().unwrap(),
+        e.games[bid()].installation.as_ref().unwrap(),
+    );
+    assert_eq!((&ia.root, &ia.prefix), (&ib.root, &ib.prefix));
+    drop(e);
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn unknown_missing_and_news_only_game_ids_are_refused() {
+    let f = fixture();
+    *install::TEST_LOCATION.lock().unwrap() = Some(f.temp.path().join("private"));
+    let news_only = synthetic("");
+    let shared = Arc::new(Mutex::new(engine::Engine::with_games(
+        Some(f.i.root.clone()),
+        f.temp.path().join("helper"),
+        vec![czn(), news_only],
+    )));
+    connect(&shared);
+    for action in [
+        "launch",
+        "stop_game",
+        "force_stop_game",
+        "check_updates",
+        "prepare",
+        "cancel_download",
+        "apply_update",
+        "recover_update",
+        "verify",
+        "uninstall",
+        "prepare_dependencies",
+        "settings",
+    ] {
+        for (payload, key) in [
+            (json!({}), "errors.games.unknown"),
+            (json!({"game_id":"nope"}), "errors.games.unknown"),
+            (json!({"game_id":null}), "errors.games.unknown"),
+            (
+                json!({"game_id":"synthetic"}),
+                "errors.install.notSupported",
+            ),
+        ] {
+            let state = engine::Engine::dispatch(&shared, action, &payload);
+            assert_eq!(error_key(&state), key, "{action} {payload}");
+        }
+    }
+    // The news-only game has no installation state.
+    let state = engine::Engine::dispatch(&shared, "state", &json!({}));
+    assert!(state["games"].get("synthetic").is_none());
+    assert!(state["games"][gid()].is_object());
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn launch_is_allowed_while_a_job_runs_for_another_game() {
+    let (_f, shared) = two_games();
+    connect(&shared);
+    shared.lock().unwrap().job =
+        json!({"kind":"prepare","game_id":bid(),"running":true,"error":null,"result":null});
+    // Game A is not touched by the job: it proceeds past the job check (and stops later).
+    let a = engine::Engine::dispatch(&shared, "launch", &ctx());
+    assert_ne!(error_key(&a), "errors.engine.waitForOperation");
+    assert!(error_key(&a).starts_with("errors."), "{a}");
+    // Game B's own files are being modified: refused.
+    let b = engine::Engine::dispatch(&shared, "launch", &json!({"game_id":bid()}));
+    assert_eq!(error_key(&b), "errors.engine.waitForOperation");
+    // A job without a game (prefix creation, account refresh) blocks every launch.
+    shared.lock().unwrap().job =
+        json!({"kind":"bootstrap","game_id":null,"running":true,"error":null,"result":null});
+    for id in [gid(), bid()] {
+        let state = engine::Engine::dispatch(&shared, "launch", &json!({"game_id":id}));
+        assert_eq!(error_key(&state), "errors.engine.waitForOperation");
+    }
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn a_job_is_refused_while_its_own_game_runs_but_allowed_while_another_runs() {
+    let (f, shared) = two_games();
+    {
+        let mut e = shared.lock().unwrap();
+        game(&mut e).prepared = Some(f.work.clone());
+        game(&mut e).launcher = Some(launch::Launcher::testing());
+    }
+    let refused = engine::Engine::dispatch(&shared, "apply_update", &ctx());
+    assert_eq!(
+        error_key(&refused),
+        "errors.processes.closeGameBeforeModify"
+    );
+    assert_eq!(refused["job"], serde_json::Value::Null);
+    assert_eq!(refused["games"][gid()]["game_starting"], false);
+    {
+        let mut e = shared.lock().unwrap();
+        game(&mut e).launcher = None;
+        e.games.get_mut(bid()).unwrap().launcher = Some(launch::Launcher::testing());
+    }
+    let started = engine::Engine::dispatch(&shared, "apply_update", &ctx());
+    assert!(started["error"].is_null(), "{started}");
+    assert_eq!(started["job"]["game_id"], gid());
+    let state = wait_job(&shared);
+    assert!(state["job"]["error"].is_null(), "{state}");
+    assert_eq!(state["job"]["game_id"], gid());
+    assert_eq!(state["games"][gid()]["version"], 55);
+    // The other game keeps its own state untouched.
+    assert_eq!(state["games"][bid()]["version"], serde_json::Value::Null);
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn cancel_download_requires_the_jobs_own_game() {
+    let (_f, shared) = two_games();
+    shared.lock().unwrap().job =
+        json!({"kind":"prepare","game_id":gid(),"running":true,"error":null,"result":null});
+    let wrong = engine::Engine::dispatch(&shared, "cancel_download", &json!({"game_id":bid()}));
+    assert_eq!(error_key(&wrong), "errors.updates.noDownloadInProgress");
+    assert!(wrong["job"]["cancelling"].is_null());
+    let right = engine::Engine::dispatch(&shared, "cancel_download", &ctx());
+    assert!(right["error"].is_null());
+    assert_eq!(right["job"]["cancelling"], true);
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn stopping_a_game_does_not_need_the_job_slot() {
+    let (_f, shared) = two_games();
+    shared.lock().unwrap().job =
+        json!({"kind":"prepare","game_id":bid(),"running":true,"error":null,"result":null});
+    // Nothing of ours is running: a clear per-game error, not "operation in progress".
+    let state = engine::Engine::dispatch(&shared, "stop_game", &ctx());
+    assert_eq!(error_key(&state), "errors.launch.noEmberGame");
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn choosing_an_installation_keeps_the_account_session() {
+    let (f, shared) = two_games();
+    connect(&shared);
+    let runner = "sh";
+    // Another folder of the same prefix, then back to the existing installation.
+    let other = f.temp.path().join("prefix/drive_c/Library");
+    std::fs::create_dir_all(&other).unwrap();
+    let state = engine::Engine::dispatch(
+        &shared,
+        "new_installation",
+        &json!({"root":other,"runner":runner,"game_id":bid()}),
+    );
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(state["connected"], true);
+    assert_eq!(
+        state["root"].as_str().unwrap(),
+        other.canonicalize().unwrap().to_string_lossy()
+    );
+    assert!(shared.lock().unwrap().session.is_some());
+    assert_eq!(state["games"][gid()]["fresh_destination"], true);
+    assert_eq!(state["games"][bid()]["fresh_destination"], true);
+    assert_eq!(
+        install::settings()["root"].as_str().unwrap(),
+        other.canonicalize().unwrap().to_string_lossy()
+    );
+    let state = engine::Engine::dispatch(
+        &shared,
+        "settings",
+        &json!({"root":f.i.root,"runner":runner,"game_id":gid()}),
+    );
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(state["connected"], true);
+    assert_eq!(state["games"][gid()]["game_installed"], true);
+    assert_eq!(state["games"][gid()]["version"], 54);
+    assert!(shared.lock().unwrap().session.is_some());
+    // The selected game being fresh at the existing root is refused (its folder is absent but A's exists).
+    let state = engine::Engine::dispatch(
+        &shared,
+        "new_installation",
+        &json!({"root":f.i.root,"runner":runner,"game_id":gid()}),
+    );
+    assert_eq!(error_key(&state), "errors.install.gameFolderExists");
+    assert_eq!(state["connected"], true);
+    // Installing the second game at the root that has only the first one is allowed.
+    let state = engine::Engine::dispatch(
+        &shared,
+        "new_installation",
+        &json!({"root":f.i.root,"runner":runner,"game_id":bid()}),
+    );
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(state["connected"], true);
+    // An open game blocks a root change: it is the prefix everything shares.
+    shared
+        .lock()
+        .unwrap()
+        .games
+        .get_mut(bid())
+        .unwrap()
+        .launcher = Some(launch::Launcher::testing());
+    let state = engine::Engine::dispatch(
+        &shared,
+        "settings",
+        &json!({"root":f.i.root,"runner":runner,"game_id":gid()}),
+    );
+    assert_eq!(
+        error_key(&state),
+        "errors.install.closeGameBeforeChangeInstall"
+    );
+    assert_eq!(state["connected"], true);
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn bootstrap_and_account_actions_need_no_game_id_but_validate_one_when_given() {
+    let (_f, shared) = two_games();
+    connect(&shared);
+    shared
+        .lock()
+        .unwrap()
+        .games
+        .get_mut(gid())
+        .unwrap()
+        .launcher = Some(launch::Launcher::testing());
+    // New prefix creation still requires that no game runs.
+    let state = engine::Engine::dispatch(
+        &shared,
+        "bootstrap",
+        &json!({"prefix":"/tmp/x","runner":"sh"}),
+    );
+    assert_eq!(error_key(&state), "errors.install.closeGameForNewPrefix");
+    let state = engine::Engine::dispatch(
+        &shared,
+        "bootstrap",
+        &json!({"prefix":"/tmp/x","runner":"sh","game_id":"nope"}),
+    );
+    assert_eq!(error_key(&state), "errors.games.unknown");
+    // Signing out is refused while any game runs.
+    let state = engine::Engine::dispatch(&shared, "logout", &json!({}));
+    assert_eq!(
+        error_key(&state),
+        "errors.session.closeGameBeforeDisconnect"
+    );
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn pending_update_pointer_migrates_the_old_single_game_format() {
+    let f = fixture();
+    metadata(&f);
+    *install::TEST_LOCATION.lock().unwrap() = Some(f.temp.path().join("private"));
+    let staging = install::cache().join("updates").join("update-test");
+    std::fs::create_dir_all(&staging).unwrap();
+    for name in ["payload", "manifest.json", "prepared.json"] {
+        std::fs::copy(f.work.join(name), staging.join(name)).unwrap();
+    }
+    let pointer = install::config().join("pending-update.json");
+    // Old format: one {root, directory} for the first catalog game.
+    fs::atomic_json(&pointer, &json!({"root":f.i.root,"directory":staging})).unwrap();
+    let migrated = engine::pending_pointers();
+    assert_eq!(migrated.keys().collect::<Vec<_>>(), vec![gid()]);
+    assert_eq!(migrated[gid()]["directory"], json!(staging));
+    let engine = engine::Engine::with_games(
+        Some(f.i.root.clone()),
+        f.temp.path().join("helper"),
+        vec![czn(), synthetic_b()],
+    );
+    assert_eq!(
+        engine.games[gid()].prepared.as_deref(),
+        Some(staging.as_path())
+    );
+    assert!(engine.games[bid()].prepared.is_none());
+    // New format keyed by game id; the other game's entry for another root is ignored.
+    fs::atomic_json(
+        &pointer,
+        &json!({"games":{gid():{"root":f.i.root,"directory":staging},bid():{"root":"/elsewhere","directory":staging}}}),
+    )
+    .unwrap();
+    let engine = engine::Engine::with_games(
+        Some(f.i.root.clone()),
+        f.temp.path().join("helper"),
+        vec![czn(), synthetic_b()],
+    );
+    assert_eq!(
+        engine.games[gid()].prepared.as_deref(),
+        Some(staging.as_path())
+    );
+    assert!(engine.games[bid()].prepared.is_none());
+    // Applying the update clears only this game's entry and rewrites the file.
+    let shared = Arc::new(Mutex::new(engine));
+    engine::Engine::dispatch(&shared, "apply_update", &ctx());
+    let state = wait_job(&shared);
+    assert!(state["job"]["error"].is_null(), "{state}");
+    let remaining = engine::pending_pointers();
+    assert!(!remaining.contains_key(gid()));
+    assert!(remaining.contains_key(bid()));
+    let saved: serde_json::Value = fs::json(&pointer).unwrap();
+    assert!(saved["games"].is_object() && saved.get("root").is_none());
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn per_game_runner_and_environment_override_the_defaults() {
+    let (f, shared) = two_games();
+    let default_runner = shared.lock().unwrap().runner.clone();
+    let state = engine::Engine::dispatch(&shared, "state", &json!({}));
+    assert_eq!(state["games"][bid()]["runner"], json!(default_runner));
+    assert_eq!(
+        state["games"][bid()]["runner_override"],
+        serde_json::Value::Null
+    );
+    fs::atomic_json(
+        &install::config().join("settings.json"),
+        &json!({"root":f.i.root,"runner":"global-wine","env":"A=1","games":{bid():{"runner":"special-wine","env":"B=2\nC=3"}}}),
+    )
+    .unwrap();
+    let e = shared.lock().unwrap();
+    let a = e.runner_for(gid());
+    assert_eq!(
+        (a.path.as_str(), a.env.clone()),
+        (
+            default_runner.as_str(),
+            vec![("A".to_string(), "1".to_string())]
+        )
+    );
+    let b = e.runner_for(bid());
+    assert_eq!(b.path, "special-wine");
+    assert_eq!(
+        b.env,
+        vec![
+            ("B".to_string(), "2".to_string()),
+            ("C".to_string(), "3".to_string())
+        ]
+    );
+    drop(e);
+    let state = engine::Engine::dispatch(&shared, "state", &json!({}));
+    assert_eq!(state["games"][bid()]["runner"], "special-wine");
+    assert_eq!(state["games"][bid()]["env"], "B=2\nC=3");
+    assert_eq!(state["games"][bid()]["runner_override"], "special-wine");
+    assert_eq!(
+        state["games"][gid()]["runner_override"],
+        serde_json::Value::Null
+    );
+    assert_eq!(state["games"][gid()]["env"], "A=1");
+    // Saving overrides through the settings action; null goes back to the default.
+    let state = engine::Engine::dispatch(
+        &shared,
+        "settings",
+        &json!({"game_id":gid(),"overrides":{"runner":"mine","env":"D=4"}}),
+    );
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(state["games"][gid()]["runner"], "mine");
+    assert_eq!(state["games"][gid()]["env"], "D=4");
+    assert_eq!(state["games"][bid()]["runner"], "special-wine");
+    let state = engine::Engine::dispatch(
+        &shared,
+        "settings",
+        &json!({"game_id":bid(),"overrides":{"runner":null,"env":null}}),
+    );
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(
+        state["games"][bid()]["runner_override"],
+        serde_json::Value::Null
+    );
+    assert_eq!(state["games"][bid()]["env"], "A=1");
+    assert_eq!(install::settings()["games"][gid()]["runner"], "mine");
+    assert!(install::settings()["games"].get(bid()).is_none());
+    // The environment is validated and an invalid one is not saved.
+    let state = engine::Engine::dispatch(
+        &shared,
+        "settings",
+        &json!({"game_id":gid(),"overrides":{"env":"WINEPREFIX=/tmp/x"}}),
+    );
+    assert_eq!(error_key(&state), "errors.install.wineprefixManaged");
+    assert_eq!(install::settings()["games"][gid()]["env"], "D=4");
+    *install::TEST_LOCATION.lock().unwrap() = None;
 }
