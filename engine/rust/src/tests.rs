@@ -495,6 +495,30 @@ fn authentication_rotation_retries_once_and_retains_identity() {
     assert_eq!(session.as_ref().unwrap().member(), "123");
 }
 #[test]
+fn terms_errors_from_game_requests_name_the_game() {
+    let terms = || auth::stove_error(&json!({"error":"code","code":406400}));
+    let session = auth::Session(json!({"access_token":"a","refresh_token":"r","member_no":"123"}));
+    let game = games::get("chaos-zero-nightmare").unwrap();
+    let client = auth::Client::testing(move |_, _, _, _| Err(terms()));
+    // The generic mapping stays game-agnostic.
+    assert!(terms().params.is_empty());
+    for error in [
+        client.game(&session, game).unwrap_err(),
+        client.published(&session, game, 1).unwrap_err(),
+    ] {
+        assert_eq!(error.key, "errors.stove.termsRequired");
+        assert_eq!(error.params["game_id"], "chaos-zero-nightmare");
+    }
+    // Other errors are left alone.
+    let other = auth::Client::testing(|_, _, _, _| Err(Error::new("errors.stove.network")));
+    assert!(other.game(&session, game).unwrap_err().params.is_empty());
+    assert!(other
+        .published(&session, game, 1)
+        .unwrap_err()
+        .params
+        .is_empty());
+}
+#[test]
 fn authentication_http_policy_and_identity_change() {
     let client = auth::Client::testing(|_, _, _, _| {
         Ok(json!({"access_token":"new","refresh_token":"refresh","member":{"member_no":"456"}}))

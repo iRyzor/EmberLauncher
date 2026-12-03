@@ -108,6 +108,41 @@ fn open_news_link(url: String) -> Result<(), Value> {
     }
     open_external(&url)
 }
+/// Same rules as the engine's `games::terms_url_valid`: the game's terms page on
+/// policy.onstove.com, with the game's own id and nothing else.
+fn terms_url_valid(url: &str, stove_id: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://policy.onstove.com") else {
+        return false;
+    };
+    let Some(query) = rest.strip_prefix('?').or_else(|| rest.strip_prefix("/?")) else {
+        return false;
+    };
+    if !query
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'=' | b'&'))
+    {
+        return false;
+    }
+    let mut ids = query.split('&').filter_map(|p| p.strip_prefix("game_id="));
+    ids.next() == Some(stove_id) && ids.next().is_none()
+}
+/// The terms page of a catalog game, or None when the game is unknown, has none
+/// or its entry does not validate.
+fn terms_link(game_id: &str, catalog: &str) -> Option<String> {
+    let catalog = serde_json::from_str::<Value>(catalog).ok()?;
+    let game = catalog["games"]
+        .as_array()?
+        .iter()
+        .find(|game| game["id"].as_str() == Some(game_id))?;
+    let url = game["terms_url"].as_str()?;
+    terms_url_valid(url, game["stove_id"].as_str()?).then(|| url.to_string())
+}
+#[tauri::command]
+fn open_terms(game_id: String) -> Result<(), Value> {
+    let url = terms_link(&game_id, include_str!("../../games/catalog.json"))
+        .ok_or_else(|| fail("errors.games.termsUnavailable"))?;
+    open_external(&url)
+}
 #[tauri::command]
 fn open_creator_profile() -> Result<(), Value> {
     open_external("https://github.com/iRyzor")
@@ -192,6 +227,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             engine_request,
             open_news_link,
+            open_terms,
             open_creator_profile
         ])
         .run(tauri::generate_context!())
@@ -200,7 +236,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::news_link_allowed;
+    use super::{news_link_allowed, terms_link};
     const CATALOG: &str = include_str!("../../games/catalog.json");
     const TWO: &str = r#"{"games":[{"news":{"page":"https://page.onstove.com/a/en/view/"}},{"id":"x"},{"news":{"page":"https://page.onstove.com/b/en/view/"}}]}"#;
     #[test]
@@ -232,5 +268,33 @@ mod tests {
             "https://page.onstove.com/a/en/view/1",
             "not json"
         ));
+    }
+    #[test]
+    fn only_catalog_games_open_their_validated_terms_page() {
+        assert_eq!(
+            terms_link("epic-seven", CATALOG).as_deref(),
+            Some("https://policy.onstove.com?inflow_path=CP_PAGE&game_id=STOVE_EPIC7")
+        );
+        assert!(terms_link("chaos-zero-nightmare", CATALOG).is_some());
+        assert!(terms_link("unknown", CATALOG).is_none());
+        assert!(terms_link("epic-seven", "not json").is_none());
+        let game = |url: &str| {
+            format!(
+                r#"{{"games":[{{"id":"x","stove_id":"STOVE_X","terms_url":"{url}"}},{{"id":"none","stove_id":"STOVE_N"}}]}}"#
+            )
+        };
+        assert!(terms_link("x", &game("https://policy.onstove.com?game_id=STOVE_X")).is_some());
+        assert!(terms_link("none", &game("https://policy.onstove.com?game_id=STOVE_X")).is_none());
+        for url in [
+            "http://policy.onstove.com?game_id=STOVE_X",
+            "https://evil.example?game_id=STOVE_X",
+            "https://policy.onstove.com.evil.example?game_id=STOVE_X",
+            "https://policy.onstove.com@evil.example?game_id=STOVE_X",
+            "https://policy.onstove.com?game_id=STOVE_Y",
+            "https://policy.onstove.com?game_id=STOVE_X&game_id=STOVE_Y",
+            "https://policy.onstove.com?game_id=STOVE_X#f",
+        ] {
+            assert!(terms_link("x", &game(url)).is_none(), "{url}");
+        }
     }
 }

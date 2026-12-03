@@ -24,6 +24,7 @@
           { "id": 139239, "category": "teamNotes", "grades": ["official"] }
         ]
       },
+      "terms_url": "https://policy.onstove.com?inflow_path=CP_PAGE&game_id=STOVE_CHAOSZERO",
       "install": {
         "folder": "ChaosZeroNightmare",
         "loader": "bin/ucldr_chaoszeronightmare_gl_loader_x64.exe",
@@ -56,6 +57,7 @@
         "publisher": "SMILEGATE · SUPER CREATIVE",
         "hero": ["EPIC", "SEVEN"]
       },
+      "experimental": true,
       "news": {
         "channel": 126,
         "language": "en",
@@ -70,6 +72,29 @@
           },
           { "id": 987, "category": "teamNotes", "grades": ["official"] }
         ]
+      },
+      "terms_url": "https://policy.onstove.com?inflow_path=CP_PAGE&game_id=STOVE_EPIC7",
+      "install": {
+        "folder": "EpicSeven",
+        "loader": "ucldr_Epic7_GL_loader_x64.exe",
+        "sdk": "BaseSDK.dll",
+        "boot_files": [
+          "basesdk.dll",
+          "ucldr_epic7_gl_loader_x64.exe",
+          "epicseven.exe"
+        ],
+        "cdn": "epic7pc-dl.game.onstove.com",
+        "sdk_fresh_install": "ac6eaec12db1dd48f82b114cbf6671d130bd455a58b78e52928819f8ba32a2a6",
+        "sdk_supported": [
+          "ac6eaec12db1dd48f82b114cbf6671d130bd455a58b78e52928819f8ba32a2a6"
+        ],
+        "process_hints": ["epic7", "epicseven"],
+        "upf": { "locale": "kr", "type_code": 1 },
+        "manifest_format": "dpms-v1",
+        "launch": "stove-loader",
+        "launch_args": ["EpicSeven.exe"],
+        "anticheat": "xigncode3",
+        "dependencies": ["webview2"]
       }
     }
   ]

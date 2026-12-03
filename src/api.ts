@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { newsPages } from "./games";
+import { games, newsPages } from "./games";
 // Engine messages are catalog keys plus parameters; the UI owns all wording.
 export type Message = { key: string; params?: Record<string, string | number> };
 export function isMessage(value: unknown): value is Message {
@@ -174,4 +174,13 @@ export async function openNewsOriginal(url: string) {
 export async function openCreatorProfile() {
   if ("__TAURI_INTERNALS__" in window) return invoke("open_creator_profile");
   window.open("https://github.com/iRyzor", "_blank", "noopener,noreferrer");
+}
+
+// Opens the game's Terms of Use page. The UI only names the game; the URL comes
+// from the compiled-in catalog (and is validated again by the desktop shell).
+export async function openTerms(gameId: string) {
+  const url = games.find((game) => game.id === gameId)?.termsUrl;
+  if (!url) throw new ApiError({ key: "errors.games.termsUnavailable" });
+  if ("__TAURI_INTERNALS__" in window) return invoke("open_terms", { gameId });
+  window.open(url, "_blank", "noopener,noreferrer");
 }

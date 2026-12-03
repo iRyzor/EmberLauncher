@@ -808,6 +808,16 @@ footer b {
   color: #ffd7cf;
   border-color: #704b44;
 }
+.terms-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.toast .terms-actions button {
+  padding: 7px 12px;
+  background: #202228;
+  color: #d3d6de;
+}
 .toast button {
   background: none;
   border: 0;
