@@ -1,12 +1,17 @@
 import base64
 import io
 import json
+from pathlib import Path
 import time
 import unittest
 from urllib.error import HTTPError, URLError
 
 from stove_linux.auth import AuthError, LAUNCHER_CLIENT_ID, LauncherSession, NoRedirect, QRChallenge, QRClient
 from stove_linux.http_context import NativeHTTPContext
+
+
+# The native allowlist derives from the compiled-in catalog.
+CATALOG=json.loads((Path(__file__).resolve().parents[1]/'games/catalog.json').read_text(encoding='utf-8'))
 
 
 class Response(io.BytesIO):
@@ -221,7 +226,7 @@ class NativeAuthTests(unittest.TestCase):
                      ('GET','https://api.onstove.com/dpms/game/v3.1/live_version?game_id=test'),
                      ('POST','https://s-api.onstove.com/sign/v2.1/pc/signin'),
                      ('POST','https://s-api.onstove.com/sign/v2.0/pc/refresh'),
-                     ('POST','https://s-api.onstove.com/gc/v1.4/check/STOVE_CHAOSZERO')]
+                     *[('POST',f'https://s-api.onstove.com/gc/v1.4/check/{game["stove_id"]}') for game in CATALOG['games']]]
         client = QRClient(http_context=NativeHTTPContext('a'*40))
         headers = client.http_context.headers(client.region)
         headers.update({'Content-Type': 'application/json', 'Authorization': 'bearer synthetic'})

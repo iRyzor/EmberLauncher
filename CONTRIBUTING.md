@@ -1,6 +1,6 @@
 # Contributing
 
-Bug reports, platform testing and focused improvements are welcome. Ember currently supports only Chaos Zero Nightmare.
+Bug reports, platform testing and focused improvements are welcome. Ember currently supports only Chaos Zero Nightmare (the catalog and engine are being prepared for more games, see "Adding a game").
 
 ## Report a problem
 
@@ -30,3 +30,24 @@ UI text lives in `src/locales/en.json` and `src/locales/es.json`: flat objects k
 The engine (Rust) never sends display prose. Errors and warnings are `{"key": "...", "params": {...}}` objects: `Error::new("errors.area.name")`, `Error::with(key, json!({...}))` and `require(condition, "errors.area.name")` in Rust, rendered by `localize()` in the UI. Add the key to both catalogs; `npm run test:ui` fails if the engine references a key that is missing from `en.json`. Enumerations such as update actions or news categories are sent as stable ids and translated under `updates.action.<id>` and `news.category.<id>`.
 
 STOVE envelope codes are mapped to keys in a single table in `engine/rust/src/auth.rs`; what each code means is in [docs/STOVE_ERROR_CODES.md](docs/STOVE_ERROR_CODES.md). The server's own message text is never shown.
+
+## Adding a game
+
+Every per-game value lives in one compiled-in file, `games/catalog.json`. The engine (`engine/rust/src/games.rs`), the native protocol crate (`engine/native-protocol`), the desktop shell (`src-tauri`) and the UI (`src/games.ts`) all embed it at build time; nothing is loaded at runtime. Network allowlists are derived from it and never widened by hand: the `/gc/v1.4/check/<stove_id>` path set, the exact CDN host and manifest path, the SDK hash allowlists and the news link prefixes. Do not add a second list of game values anywhere else.
+
+Fields (snake_case, unknown fields are rejected):
+
+- `id` (lowercase slug, unique), `stove_id` (the STOVE service code, unique, `[A-Z0-9_]`), `title`.
+- `brand`: `publisher`, `hero` (title lines), `artwork` (file under `public/`, starting with `/`), `tagline` with both `en` and `es`.
+- `news` (optional): STOVE `channel`, `language`, `page` (must be `https://page.onstove.com/.../` ending in `/`) and `boards`, each with `id`, a `category` (needs `news.category.<category>` in both locale catalogs) and the accepted channel `grades`. A game without `news` shows no news feed.
+- `install` (optional): `folder`, `loader`, `sdk`, `boot_files` (lowercase), `cdn` host, `sdk_fresh_install`, `sdk_supported`, `process_hints` (lowercase command-line markers), the `upf` metadata, and the closed enums `manifest_format`, `launch` and `dependencies`. A game without `install` is news-only; install paths report `errors.install.notSupported`.
+
+Pure data, safe to copy from the STOVE page and the game's own files: ids, titles, branding, news channel and boards, folder and file names, process hints.
+
+Needs research per game, not just data:
+
+- `manifest_format`, `launch` and `dependencies` are enums with one variant each today. A game that differs needs a new variant and the matching code in `manifest.rs`, `launch.rs` and `runtime.rs`, with tests.
+- `sdk_supported` and `sdk_fresh_install` are SDK hashes that must be vetted against the real files before they are added; an unknown SDK is refused on purpose.
+- The `cdn` host and the manifest and package layout must be confirmed from real traffic.
+
+Run `cargo test` for the engine, native protocol and shell crates, and `npm run test:ui`; the catalog validation test checks ids, hosts, paths, hashes, news URLs and locale keys.

@@ -1,7 +1,8 @@
 use crate::{
     fs,
+    games::Game,
     install::{config, Installation},
-    now, require, text, Error, Result, GAME,
+    now, require, text, Error, Result,
 };
 use hmac::{Hmac, Mac};
 use rand::RngCore;
@@ -519,15 +520,15 @@ impl Client {
             other => other,
         }
     }
-    pub fn game(&self, s: &Session) -> Result<Value> {
-        let mut value=self.request("POST",&format!("https://s-api.onstove.com/gc/v1.4/check/{GAME}"),json!({"device_info":{"device_key":""},"gds_info":self.region.gds()?,"skip_provider_check":false,"skip_session_check":false}),true,json!({"Authorization":format!("bearer {}",s.token()),"Captcha-Token":"","market-name":"PC_MARKET"}))?;
+    pub fn game(&self, s: &Session, game: &Game) -> Result<Value> {
+        let mut value=self.request("POST",&format!("https://s-api.onstove.com/gc/v1.4/check/{}",game.stove_id),json!({"device_info":{"device_key":""},"gds_info":self.region.gds()?,"skip_provider_check":false,"skip_session_check":false}),true,json!({"Authorization":format!("bearer {}",s.token()),"Captcha-Token":"","market-name":"PC_MARKET"}))?;
         let result = checked(3, &value);
         wipe(&mut value);
         let mut result = result?;
         result["_received_at_ms"] = json!((now() * 1000.0) as u64);
         Ok(result)
     }
-    pub fn published(&self, s: &Session, installed: u64) -> Result<Value> {
+    pub fn published(&self, s: &Session, game: &Game, installed: u64) -> Result<Value> {
         let member = Zeroizing::new(s.member());
         require(
             !member.is_empty() && member.len() <= 32 && member.bytes().all(|c| c.is_ascii_digit()),
@@ -536,8 +537,8 @@ impl Client {
         let key = Zeroizing::new(format!("{}:{}", *member, self.profile.suffix));
         let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())
             .map_err(|_| Error::new("errors.protocol.invalidProfile"))?;
-        mac.update(GAME.as_bytes());
+        mac.update(game.stove_id.as_bytes());
         let ticket = format!("{:x}", mac.finalize().into_bytes());
-        self.request("GET",&format!("https://api.onstove.com/dpms/game/v3.1/live_version?game_id={GAME}&local_version={installed}&pc_room=false"),Value::Null,true,json!({"Authorization":format!("bearer {}",s.token()),"ticket":ticket}))
+        self.request("GET",&format!("https://api.onstove.com/dpms/game/v3.1/live_version?game_id={}&local_version={installed}&pc_room=false",game.stove_id),Value::Null,true,json!({"Authorization":format!("bearer {}",s.token()),"ticket":ticket}))
     }
 }

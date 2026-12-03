@@ -10,6 +10,8 @@ import unittest
 from stove_linux.manifest import repair_plan
 
 ROOT=Path(__file__).resolve().parents[1]
+# The engine reads game data from the compiled-in catalog; so do these checks.
+GAME=json.loads((ROOT/'games/catalog.json').read_text(encoding='utf-8'))['games'][0]
 BINARY=Path(os.environ['EMBER_TEST_ENGINE']) if os.environ.get('EMBER_TEST_ENGINE') else ROOT/'src-tauri/engine'/('stove-engine.exe' if sys.platform=='win32' else 'stove-engine')
 
 
@@ -60,7 +62,7 @@ class RustEngineTests(unittest.TestCase):
             states=self.rpc(folder,root,[{'action':'new_installation','payload':{'root':str(root),'runner':runner}}, {'action':'shutdown'}])
             self.assertNotIn('error',states[0])
             self.assertTrue(states[0]['fresh_destination'])
-            self.assertFalse((root/'Games/ChaosZeroNightmare').exists())
+            self.assertFalse((root/'Games'/GAME['install']['folder']).exists())
             saved=json.loads((Path(folder)/'config/settings.json').read_text())
             self.assertEqual(Path(saved['root']).resolve(),root.resolve())
             self.assertEqual(saved['runner'],runner)
@@ -75,7 +77,7 @@ class RustEngineTests(unittest.TestCase):
             content=b'new content'
             md5=hashlib.md5(content).hexdigest()
             records=['0|D|/bin',f'1|F|/bin/data.txt|55|2|gz|{len(content)}|6|{md5}|{"a"*32}|a|', '2|G|/bin/generated.txt','3|R|/bin/remove.txt']
-            raw=json.dumps({'service_code':'STOVE_CHAOSZERO','version_no':55,'files':records,'startpos':0,'extract_size':str(len(content)),'packed_size':'6'}).encode()
+            raw=json.dumps({'service_code':GAME['stove_id'],'version_no':55,'files':records,'startpos':0,'extract_size':str(len(content)),'packed_size':'6'}).encode()
             manifest=Path(folder)/'manifest.json'
             manifest.write_bytes(raw)
             for stage in range(3):

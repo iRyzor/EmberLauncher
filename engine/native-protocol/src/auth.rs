@@ -7,9 +7,37 @@ use reqwest::{
     Method, Url,
 };
 use serde_json::{json, Value};
-use std::{io::Read, time::Duration};
+use std::{collections::HashSet, io::Read, sync::OnceLock, time::Duration};
 use zeroize::{Zeroize, Zeroizing};
 const LIMIT: usize = 1_048_576;
+const CATALOG: &str = include_str!("../../../games/catalog.json");
+
+/// Exact `/gc/v1.4/check/<stove_id>` paths for the games in the compiled-in catalog.
+/// Membership is exact string equality, never a prefix or pattern.
+fn game_check_paths() -> &'static HashSet<String> {
+    static PATHS: OnceLock<HashSet<String>> = OnceLock::new();
+    PATHS.get_or_init(|| {
+        paths_from(CATALOG).expect("games/catalog.json is validated by the engine tests")
+    })
+}
+fn paths_from(catalog: &str) -> Option<HashSet<String>> {
+    let catalog: Value = serde_json::from_str(catalog).ok()?;
+    catalog["games"]
+        .as_array()?
+        .iter()
+        .map(|game| {
+            let id = game["stove_id"].as_str()?;
+            (!id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+            .then(|| format!("/gc/v1.4/check/{id}"))
+        })
+        .collect()
+}
+fn game_check_allowed(path: &str) -> bool {
+    game_check_paths().contains(path)
+}
 
 fn error(kind: &str) -> Value {
     json!({"error":kind})
@@ -176,11 +204,10 @@ fn request_data(value: &Value) -> Result<RequestData, Value> {
         (Some("api.onstove.com"), "/auth-secure/v1.0/qr", "POST") => true,
         (Some("api.onstove.com"), "/auth-secure/v1.0/qr/status", "GET") => true,
         (Some("api.onstove.com"), "/dpms/game/v3.1/live_version", "GET") => true,
-        (
-            Some("s-api.onstove.com"),
-            "/sign/v2.1/pc/signin" | "/sign/v2.0/pc/refresh" | "/gc/v1.4/check/STOVE_CHAOSZERO",
-            "POST",
-        ) => true,
+        (Some("s-api.onstove.com"), "/sign/v2.1/pc/signin" | "/sign/v2.0/pc/refresh", "POST") => {
+            true
+        }
+        (Some("s-api.onstove.com"), path, "POST") => game_check_allowed(path),
         _ => false,
     };
     if !allowed {
@@ -312,6 +339,48 @@ pub unsafe extern "C" fn ember_auth_call(
 }
 #[cfg(test)]
 mod tests {
+    fn check_request(id: &str) -> Result<RequestData, Value> {
+        request_data(
+            &json!({"method":"POST","url":format!("https://s-api.onstove.com/gc/v1.4/check/{id}"),"headers":{"Authorization":"bearer x"},"payload":{}}),
+        )
+    }
+    #[test]
+    fn game_check_allowlist_is_exactly_the_catalog_ids() {
+        let catalog: Value = serde_json::from_str(CATALOG).unwrap();
+        let ids: Vec<_> = catalog["games"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["stove_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(!ids.is_empty());
+        for id in &ids {
+            assert!(check_request(id).is_ok(), "{id}");
+        }
+        for rejected in [
+            "STOVE_OTHER",
+            "",
+            "stove_chaoszero",
+            "STOVE_CHAOSZERO/",
+            "STOVE_CHAOSZERO/extra",
+            "STOVE_CHAOSZERO%2F",
+            "STOVE_CHAOS",
+        ] {
+            assert!(check_request(rejected).is_err(), "{rejected}");
+        }
+        assert!(request_data(&json!({"method":"GET","url":format!("https://s-api.onstove.com/gc/v1.4/check/{}",ids[0]),"headers":{}})).is_err());
+        assert!(request_data(&json!({"method":"POST","url":format!("https://api.onstove.com/gc/v1.4/check/{}",ids[0]),"headers":{}})).is_err());
+    }
+    #[test]
+    fn game_check_paths_derive_from_any_catalog_without_globs() {
+        let paths =
+            paths_from(r#"{"games":[{"stove_id":"STOVE_A"},{"stove_id":"STOVE_B2"}]}"#).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains("/gc/v1.4/check/STOVE_A"));
+        assert!(!paths.contains("/gc/v1.4/check/STOVE_"));
+        assert!(paths_from(r#"{"games":[{"stove_id":"bad/../id"}]}"#).is_none());
+        assert!(paths_from(r#"{"games":[{"stove_id":""}]}"#).is_none());
+    }
     use super::*;
     #[test]
     fn maintenance_code_keeps_only_whitelisted_notice_fields() {

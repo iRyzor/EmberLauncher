@@ -1,5 +1,7 @@
 //! Durable write-ahead journal; verified backups precede every game mutation.
-use crate::{fs, install::Installation, manifest, processes, require, updates, Error, Result, SDK};
+use crate::{
+    fs, games::Game, install::Installation, manifest, processes, require, updates, Error, Result,
+};
 use cap_std::fs::Dir;
 use serde_json::{json, Value};
 use std::{
@@ -7,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 pub struct Transaction {
+    info: &'static Game,
     game: PathBuf,
     prepared: PathBuf,
     root: Dir,
@@ -15,10 +18,11 @@ pub struct Transaction {
     pub state: Value,
 }
 impl Transaction {
-    pub fn new(game: &Path, prepared: &Path) -> Result<Self> {
+    pub fn new(info: &'static Game, game: &Path, prepared: &Path) -> Result<Self> {
         let root = fs::directory(game, false)?;
         let lock = fs::Lock::at(&root, ".stove-update.lock")?;
         Ok(Self {
+            info,
             game: game.into(),
             prepared: prepared.into(),
             journal: game.join(".stove-update-transaction"),
@@ -226,14 +230,14 @@ impl Transaction {
         installation: Option<&Installation>,
         mut after: impl FnMut(&Value) -> Result<()>,
     ) -> Result<Value> {
-        manifest::parse(raw, version)?;
+        manifest::parse(self.info, raw, version)?;
         require(
             receipt["manifest_sha256"].as_str() == Some(fs::sha(raw).as_str()),
             "errors.transaction.manifestChanged",
         )?;
         if let Some(i) = installation {
             processes::idle(i)?;
-            require(i.game() == self.game, "errors.transaction.badInstall")?;
+            require(i.game_dir() == self.game, "errors.transaction.badInstall")?;
             require(
                 receipt["published_version"].as_u64() == Some(version)
                     && receipt["distribution_version"]
@@ -242,7 +246,7 @@ impl Transaction {
                 "errors.transaction.invalidVersionTransition",
             )?;
         }
-        let plan = manifest::plan(&self.game, raw, version)?;
+        let plan = manifest::plan(self.info, &self.game, raw, version)?;
         require(plan["blocked"] == false, "errors.transaction.lockedTargets")?;
         let staged = receipt["staged"]
             .as_array()
@@ -322,7 +326,7 @@ impl Transaction {
                 }
                 after(item)?;
             }
-            let checked = manifest::plan(&self.game, raw, version)?;
+            let checked = manifest::plan(self.info, &self.game, raw, version)?;
             require(
                 checked["blocked"] == false
                     && checked["entries"]
@@ -361,7 +365,14 @@ pub fn fresh(
     version: u64,
     receipt: &Value,
 ) -> Result<Value> {
-    fresh_checked(i, prepared, raw, version, receipt, SDK)
+    fresh_checked(
+        i,
+        prepared,
+        raw,
+        version,
+        receipt,
+        &i.install.sdk_fresh_install,
+    )
 }
 pub(crate) fn fresh_checked(
     i: &Installation,
@@ -375,30 +386,30 @@ pub(crate) fn fresh_checked(
     processes::idle(i)?;
     require(
         receipt["distribution_version"] == 0
-            && receipt["installation_root"].as_str() == Some(i.game().to_string_lossy().as_ref()),
+            && receipt["installation_root"].as_str()
+                == Some(i.game_dir().to_string_lossy().as_ref()),
         "errors.transaction.preparationWrongDestination",
     )?;
-    let records = manifest::parse(raw, version)?;
+    let records = manifest::parse(i.game, raw, version)?;
     let files: HashSet<_> = records
         .iter()
         .filter(|x| x["kind"] == "F")
         .map(|x| manifest::folded(x["path"].as_str().unwrap()))
         .collect();
     require(
-        [
-            "bin/basesdk.dll",
-            "bin/ucldr_chaoszeronightmare_gl_loader_x64.exe",
-            "bin/ssr-stove-shield.exe",
-        ]
-        .iter()
-        .all(|x| files.contains(*x)),
+        i.install
+            .boot_files
+            .iter()
+            .all(|x| files.contains(&manifest::folded(x))),
         "errors.transaction.missingBootFiles",
     )?;
     let sdk = receipt["staged"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|x| manifest::folded(x["path"].as_str().unwrap_or("")) == "bin/basesdk.dll")
+        .find(|x| {
+            manifest::folded(x["path"].as_str().unwrap_or("")) == manifest::folded(&i.install.sdk)
+        })
         .ok_or_else(|| Error::new("errors.transaction.missingSdk"))?;
     let dir = fs::directory(prepared, false)?;
     let mut file = fs::open(
@@ -411,14 +422,14 @@ pub(crate) fn fresh_checked(
         fs::hash(&mut file, false)? == sdk_hash,
         "errors.transaction.publishedSdkNeedsProfile",
     )?;
-    let parent = i.game().parent().unwrap().to_owned();
+    let parent = i.game_dir().parent().unwrap().to_owned();
     let parent_dir = fs::directory(&parent, true)?;
     let _lock = fs::Lock::at(&parent_dir, ".ember-install.lock")?;
     Installation::fresh(&i.root)?;
     let build = tempfile::Builder::new()
         .prefix(".ember-install-")
         .tempdir_in(&parent)?;
-    let mut tx = Transaction::new(build.path(), prepared)?;
+    let mut tx = Transaction::new(i.game, build.path(), prepared)?;
     tx.apply(raw, version, receipt, None, |_| Ok(()))?;
     tx.finalize()?;
     drop(tx);
@@ -436,7 +447,7 @@ pub(crate) fn fresh_checked(
         fs::atomic(&target, &bytes)?;
         std::fs::remove_file(source)?;
     }
-    let checked = manifest::plan(build.path(), raw, version)?;
+    let checked = manifest::plan(i.game, build.path(), raw, version)?;
     require(
         checked["blocked"] == false
             && checked["entries"]
@@ -448,7 +459,7 @@ pub(crate) fn fresh_checked(
     )?;
     processes::idle(i)?;
     Installation::fresh(&i.root)?;
-    fs::publish(build.path(), &i.game())?;
+    fs::publish(build.path(), &i.game_dir())?;
     Ok(
         json!({"installed":true,"version":version,"verified_files":records.iter().filter(|x|x["kind"]=="F").count()}),
     )

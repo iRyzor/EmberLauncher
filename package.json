@@ -12,7 +12,7 @@
     "format": "prettier --write src vite.config.js",
     "test:engine": "cargo test --locked --manifest-path engine/rust/Cargo.toml -- --test-threads=1 && uv run --project tests/oracles python tools/build_oracles.py && uv run --project tests/oracles python tools/run_checks.py",
     "portable": "npm run engine:build && tauri build --bundles deb && python tools/package_portable.py",
-    "test:ui": "node --experimental-strip-types --test tests/test_news_content.ts tests/test_i18n.ts tests/test_i18n_ui.ts tests/test_engine_messages.ts"
+    "test:ui": "node --experimental-strip-types --test tests/test_news_content.ts tests/test_i18n.ts tests/test_i18n_ui.ts tests/test_engine_messages.ts tests/test_games.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

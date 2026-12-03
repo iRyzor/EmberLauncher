@@ -9,6 +9,15 @@ use std::{
         Arc, Mutex,
     },
 };
+fn czn() -> &'static games::Game {
+    games::primary()
+}
+fn cdn() -> &'static str {
+    &czn().install.as_ref().unwrap().cdn
+}
+fn upf_name() -> String {
+    format!("GameManifest_{}.upf", czn().stove_id)
+}
 fn record(path: &str, data: &[u8], packed: &[u8]) -> String {
     format!(
         "1|F|/{path}|55|1|gz|{}|{}|{:x}|{:x}|a|",
@@ -19,7 +28,7 @@ fn record(path: &str, data: &[u8], packed: &[u8]) -> String {
     )
 }
 fn manifest_raw(records: Vec<String>, size: u64, packed: u64) -> Vec<u8> {
-    serde_json::to_vec(&json!({"service_code":GAME,"version_no":55,"files":records,"extract_size":size.to_string(),"packed_size":packed.to_string(),"startpos":0})).unwrap()
+    serde_json::to_vec(&json!({"service_code":czn().stove_id,"version_no":55,"files":records,"extract_size":size.to_string(),"packed_size":packed.to_string(),"startpos":0})).unwrap()
 }
 struct Fixture {
     temp: tempfile::TempDir,
@@ -31,18 +40,24 @@ struct Fixture {
 fn fixture() -> Fixture {
     let temp = tempfile::tempdir().unwrap();
     let prefix = temp.path().join("prefix");
-    std::fs::create_dir_all(prefix.join("drive_c/Smilegate/Games/ChaosZeroNightmare/bin")).unwrap();
+    std::fs::create_dir_all(
+        prefix
+            .join("drive_c/Smilegate/Games")
+            .join(&czn().install.as_ref().unwrap().folder)
+            .join("bin"),
+    )
+    .unwrap();
     std::fs::write(prefix.join("system.reg"), b"test").unwrap();
     let i = install::Installation::discover(&prefix.join("drive_c/Smilegate")).unwrap();
     let work = temp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let raw = manifest_raw(vec![record("bin/data.txt", b"new", b"packed")], 3, 6);
-    let mut receipt = manifest::plan(&i.game(), &raw, 55).unwrap();
+    let mut receipt = manifest::plan(czn(), &i.game_dir(), &raw, 55).unwrap();
     fs::atomic(&work.join("payload"), b"new").unwrap();
     receipt["distribution_version"] = json!(54);
     receipt["published_version"] = json!(55);
     receipt["staged"] = json!([{"path":"bin/data.txt","staged_file":"payload"}]);
-    receipt["installation_root"] = json!(i.game());
+    receipt["installation_root"] = json!(i.game_dir());
     receipt["fresh_install"] = json!(false);
     fs::atomic(&work.join("manifest.json"), &raw).unwrap();
     fs::atomic_json(&work.join("prepared.json"), &receipt).unwrap();
@@ -55,30 +70,30 @@ fn fixture() -> Fixture {
     }
 }
 fn metadata(f: &Fixture) {
-    let folder = f.i.game().join("combinedata_manifest");
+    let folder = f.i.game_dir().join("combinedata_manifest");
     std::fs::create_dir(&folder).unwrap();
     let connection = rusqlite::Connection::open(folder.join("cacheii.db")).unwrap();
     connection.execute_batch("CREATE TABLE installed_info(file_name TEXT,file_size BIGINT,file_hash VARCHAR(32)); INSERT INTO installed_info VALUES('old',3,'OLD')").unwrap();
     fs::atomic_json(
-        &folder.join(format!("GameManifest_{GAME}.upf")),
-        &json!({"game_id":GAME,"local_version":54,"unknown_public_field":"preserve"}),
+        &folder.join(upf_name()),
+        &json!({"game_id":czn().stove_id,"local_version":54,"unknown_public_field":"preserve"}),
     )
     .unwrap();
 }
 #[test]
 fn manifest_records_and_plan() {
     let f = fixture();
-    let plan = manifest::plan(&f.i.game(), &f.raw, 55).unwrap();
+    let plan = manifest::plan(czn(), &f.i.game_dir(), &f.raw, 55).unwrap();
     assert_eq!(plan["entries"][0]["status"], "missing");
     assert_eq!(plan["download_bytes"], 6);
-    std::fs::write(f.i.game().join("bin/data.txt"), b"new").unwrap();
+    std::fs::write(f.i.game_dir().join("bin/data.txt"), b"new").unwrap();
     assert_eq!(
-        manifest::plan(&f.i.game(), &f.raw, 55).unwrap()["entries"][0]["status"],
+        manifest::plan(czn(), &f.i.game_dir(), &f.raw, 55).unwrap()["entries"][0]["status"],
         "matching"
     );
-    std::fs::write(f.i.game().join("bin/data.txt"), b"bad").unwrap();
+    std::fs::write(f.i.game_dir().join("bin/data.txt"), b"bad").unwrap();
     assert_eq!(
-        manifest::plan(&f.i.game(), &f.raw, 55).unwrap()["entries"][0]["status"],
+        manifest::plan(czn(), &f.i.game_dir(), &f.raw, 55).unwrap()["entries"][0]["status"],
         "modified"
     );
 }
@@ -98,7 +113,7 @@ fn manifest_rejects_unsafe_paths() {
         "bin/a\0b",
     ] {
         let raw = manifest_raw(vec![record(path, b"new", b"packed")], 3, 6);
-        assert!(manifest::parse(&raw, 55).is_err(), "{path}");
+        assert!(manifest::parse(czn(), &raw, 55).is_err(), "{path}");
     }
 }
 #[test]
@@ -113,7 +128,7 @@ fn manifest_rejects_identity_sizes_and_duplicates() {
     ] {
         let mut v: serde_json::Value = serde_json::from_slice(&f.raw).unwrap();
         v[key] = value;
-        assert!(manifest::parse(&serde_json::to_vec(&v).unwrap(), 55).is_err());
+        assert!(manifest::parse(czn(), &serde_json::to_vec(&v).unwrap(), 55).is_err());
     }
     let raw = manifest_raw(
         vec![
@@ -123,34 +138,36 @@ fn manifest_rejects_identity_sizes_and_duplicates() {
         6,
         12,
     );
-    assert!(manifest::parse(&raw, 55).is_err());
+    assert!(manifest::parse(czn(), &raw, 55).is_err());
 }
 #[test]
 fn manifest_url_only_exact_https_cdn() {
-    let path = format!("/game/dpms_{GAME}/{GAME}_55.json");
+    let id = &czn().stove_id;
+    let path = format!("/game/dpms_{id}/{id}_55.json");
     assert_eq!(
-        manifest::url(&format!("http://{}{}?x=1", manifest::CDN, path), 55).unwrap(),
-        format!("https://{}{}?x=1", manifest::CDN, path)
+        manifest::url(czn(), &format!("http://{}{}?x=1", cdn(), path), 55).unwrap(),
+        format!("https://{}{}?x=1", cdn(), path)
     );
     for url in [
         format!("https://evil.invalid{path}"),
-        format!("https://{}:444{path}", manifest::CDN),
-        format!("https://u@{}{path}", manifest::CDN),
-        format!("https://{}{path}#x", manifest::CDN),
+        format!("https://{}:444{path}", cdn()),
+        format!("https://u@{}{path}", cdn()),
+        format!("https://{}{path}#x", cdn()),
     ] {
-        assert!(manifest::url(&url, 55).is_err());
+        assert!(manifest::url(czn(), &url, 55).is_err());
     }
 }
 #[test]
 fn package_coordinates_and_version_summary() {
-    assert!(download::package_url(&json!({"build":true,"chunk":1,"startpos":0})).is_err());
+    assert!(download::package_url(czn(), &json!({"build":true,"chunk":1,"startpos":0})).is_err());
     assert!(
-        download::package_url(&json!({"build":55,"chunk":2,"startpos":56}))
+        download::package_url(czn(), &json!({"build":55,"chunk":2,"startpos":56}))
             .unwrap()
             .ends_with("v56/55_2.gz")
     );
     let v = updates::published(
-        &json!({"live_version":55,"live_project_url":manifest::default_url(55)}),
+        czn(),
+        &json!({"live_version":55,"live_project_url":manifest::default_url(czn(), 55).unwrap()}),
         55,
     )
     .unwrap();
@@ -160,12 +177,12 @@ fn package_coordinates_and_version_summary() {
 #[test]
 fn transaction_apply_and_archive_retains_backup() {
     let f = fixture();
-    std::fs::write(f.i.game().join("bin/data.txt"), b"old").unwrap();
-    let mut tx = transaction::Transaction::new(&f.i.game(), &f.work).unwrap();
+    std::fs::write(f.i.game_dir().join("bin/data.txt"), b"old").unwrap();
+    let mut tx = transaction::Transaction::new(czn(), &f.i.game_dir(), &f.work).unwrap();
     tx.apply(&f.raw, 55, &f.receipt, None, |_| Ok(())).unwrap();
     let archive = tx.finalize().unwrap();
     assert_eq!(
-        std::fs::read(f.i.game().join("bin/data.txt")).unwrap(),
+        std::fs::read(f.i.game_dir().join("bin/data.txt")).unwrap(),
         b"new"
     );
     assert_eq!(std::fs::read(archive.join("0")).unwrap(), b"old");
@@ -174,15 +191,15 @@ fn transaction_apply_and_archive_retains_backup() {
 #[test]
 fn transaction_error_rolls_back_original() {
     let f = fixture();
-    std::fs::write(f.i.game().join("bin/data.txt"), b"old").unwrap();
-    let mut tx = transaction::Transaction::new(&f.i.game(), &f.work).unwrap();
+    std::fs::write(f.i.game_dir().join("bin/data.txt"), b"old").unwrap();
+    let mut tx = transaction::Transaction::new(czn(), &f.i.game_dir(), &f.work).unwrap();
     assert!(tx
         .apply(&f.raw, 55, &f.receipt, None, |_| Err(Error::new(
             "synthetic failure"
         )))
         .is_err());
     assert_eq!(
-        std::fs::read(f.i.game().join("bin/data.txt")).unwrap(),
+        std::fs::read(f.i.game_dir().join("bin/data.txt")).unwrap(),
         b"old"
     );
     assert_eq!(tx.load().unwrap()["phase"], "rolled_back");
@@ -190,9 +207,9 @@ fn transaction_error_rolls_back_original() {
 #[test]
 fn interrupted_transaction_can_recover() {
     let f = fixture();
-    std::fs::write(f.i.game().join("bin/data.txt"), b"old").unwrap();
+    std::fs::write(f.i.game_dir().join("bin/data.txt"), b"old").unwrap();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut tx = transaction::Transaction::new(&f.i.game(), &f.work).unwrap();
+        let mut tx = transaction::Transaction::new(czn(), &f.i.game_dir(), &f.work).unwrap();
         tx.apply(&f.raw, 55, &f.receipt, None, |_| {
             panic!("synthetic interruption")
         })
@@ -200,30 +217,34 @@ fn interrupted_transaction_can_recover() {
     }));
     assert!(outcome.is_err());
     assert_eq!(
-        std::fs::read(f.i.game().join("bin/data.txt")).unwrap(),
+        std::fs::read(f.i.game_dir().join("bin/data.txt")).unwrap(),
         b"new"
     );
-    let mut tx = transaction::Transaction::new(&f.i.game(), &f.work).unwrap();
+    let mut tx = transaction::Transaction::new(czn(), &f.i.game_dir(), &f.work).unwrap();
     tx.rollback().unwrap();
     tx.finalize().unwrap();
     assert_eq!(
-        std::fs::read(f.i.game().join("bin/data.txt")).unwrap(),
+        std::fs::read(f.i.game_dir().join("bin/data.txt")).unwrap(),
         b"old"
     );
 }
 #[test]
 fn corrupt_backup_blocks_recovery_before_any_write() {
     let f = fixture();
-    std::fs::write(f.i.game().join("bin/data.txt"), b"old").unwrap();
+    std::fs::write(f.i.game_dir().join("bin/data.txt"), b"old").unwrap();
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut tx = transaction::Transaction::new(&f.i.game(), &f.work).unwrap();
+        let mut tx = transaction::Transaction::new(czn(), &f.i.game_dir(), &f.work).unwrap();
         let _ = tx.apply(&f.raw, 55, &f.receipt, None, |_| panic!("interrupted"));
     }));
-    std::fs::write(f.i.game().join(".stove-update-transaction/0"), b"corrupt").unwrap();
-    let mut tx = transaction::Transaction::new(&f.i.game(), &f.work).unwrap();
+    std::fs::write(
+        f.i.game_dir().join(".stove-update-transaction/0"),
+        b"corrupt",
+    )
+    .unwrap();
+    let mut tx = transaction::Transaction::new(czn(), &f.i.game_dir(), &f.work).unwrap();
     assert!(tx.rollback().is_err());
     assert_eq!(
-        std::fs::read(f.i.game().join("bin/data.txt")).unwrap(),
+        std::fs::read(f.i.game_dir().join("bin/data.txt")).unwrap(),
         b"new"
     );
 }
@@ -231,7 +252,7 @@ fn corrupt_backup_blocks_recovery_before_any_write() {
 fn staged_corruption_rejected_before_journal() {
     let f = fixture();
     std::fs::write(f.work.join("payload"), b"bad").unwrap();
-    let mut tx = transaction::Transaction::new(&f.i.game(), &f.work).unwrap();
+    let mut tx = transaction::Transaction::new(czn(), &f.i.game_dir(), &f.work).unwrap();
     assert!(tx.apply(&f.raw, 55, &f.receipt, None, |_| Ok(())).is_err());
     assert!(!updates::recovery(Some(&f.i)));
 }
@@ -239,13 +260,13 @@ fn staged_corruption_rejected_before_journal() {
 fn manifest_tamper_rejected() {
     let f = fixture();
     std::fs::write(f.work.join("manifest.json"), b"{}").unwrap();
-    assert!(updates::summary(&f.work).is_err());
+    assert!(updates::summary(czn(), &f.work).is_err());
 }
 #[test]
 fn metadata_commit_preserves_public_fields_and_schema() {
     let f = fixture();
     metadata(&f);
-    let mut tx = transaction::Transaction::new(&f.i.game(), &f.work).unwrap();
+    let mut tx = transaction::Transaction::new(czn(), &f.i.game_dir(), &f.work).unwrap();
     tx.apply(&f.raw, 55, &f.receipt, Some(&f.i), |_| Ok(()))
         .unwrap();
     tx.finalize().unwrap();
@@ -254,8 +275,8 @@ fn metadata_commit_preserves_public_fields_and_schema() {
     assert_eq!(state["tracked_files"], 1);
     assert_eq!(state["tracked_bytes"], 3);
     let value = fs::json(
-        &f.i.game()
-            .join(format!("combinedata_manifest/GameManifest_{GAME}.upf")),
+        &f.i.game_dir()
+            .join(format!("combinedata_manifest/{}", upf_name())),
     )
     .unwrap();
     assert_eq!(value["unknown_public_field"], "preserve");
@@ -264,8 +285,8 @@ fn metadata_commit_preserves_public_fields_and_schema() {
 fn metadata_failure_rolls_back_database_and_version() {
     let f = fixture();
     metadata(&f);
-    std::fs::write(f.i.game().join("bin/data.txt"), b"old").unwrap();
-    let mut tx = transaction::Transaction::new(&f.i.game(), &f.work).unwrap();
+    std::fs::write(f.i.game_dir().join("bin/data.txt"), b"old").unwrap();
+    let mut tx = transaction::Transaction::new(czn(), &f.i.game_dir(), &f.work).unwrap();
     assert!(tx
         .apply(&f.raw, 55, &f.receipt, Some(&f.i), |item| {
             if item["kind"] == "metadata" {
@@ -280,7 +301,7 @@ fn metadata_failure_rolls_back_database_and_version() {
         54
     );
     assert_eq!(
-        std::fs::read(f.i.game().join("bin/data.txt")).unwrap(),
+        std::fs::read(f.i.game_dir().join("bin/data.txt")).unwrap(),
         b"old"
     );
 }
@@ -299,25 +320,21 @@ fn fresh_destination_and_publication_never_replace() {
 #[test]
 fn fresh_install_off_tree_complete_metadata() {
     let f = fixture();
-    std::fs::remove_dir_all(f.i.game()).unwrap();
+    std::fs::remove_dir_all(f.i.game_dir()).unwrap();
+    let install = czn().install.as_ref().unwrap();
     let records = vec![
         "0|D|/bin".to_string(),
-        record("bin/BaseSDK.dll", b"synthetic-sdk", b"packed"),
-        record(
-            "bin/ucldr_chaoszeronightmare_gl_loader_x64.exe",
-            b"loader",
-            b"packed",
-        )
-        .replacen("1|", "2|", 1),
+        record(&install.sdk, b"synthetic-sdk", b"packed"),
+        record(&install.loader, b"loader", b"packed").replacen("1|", "2|", 1),
         record("bin/ssr-stove-shield.exe", b"shield", b"packed").replacen("1|", "3|", 1),
     ];
     let raw = manifest_raw(records, 25, 18);
     let empty = tempfile::tempdir().unwrap();
-    let mut receipt = manifest::plan(empty.path(), &raw, 55).unwrap();
+    let mut receipt = manifest::plan(czn(), empty.path(), &raw, 55).unwrap();
     receipt["distribution_version"] = json!(0);
     receipt["published_version"] = json!(55);
-    receipt["installation_root"] = json!(f.i.game());
-    receipt["staged"] = json!([{ "path":"bin/BaseSDK.dll","staged_file":"sdk"},{"path":"bin/ucldr_chaoszeronightmare_gl_loader_x64.exe","staged_file":"loader"},{"path":"bin/ssr-stove-shield.exe","staged_file":"shield"}]);
+    receipt["installation_root"] = json!(f.i.game_dir());
+    receipt["staged"] = json!([{ "path":install.sdk,"staged_file":"sdk"},{"path":install.loader,"staged_file":"loader"},{"path":"bin/ssr-stove-shield.exe","staged_file":"shield"}]);
     for (p, data) in [
         ("sdk", b"synthetic-sdk".as_slice()),
         ("loader", b"loader"),
@@ -353,7 +370,7 @@ fn fresh_install_off_tree_complete_metadata() {
 #[test]
 fn prefix_lock_prevents_second_writer() {
     let f = fixture();
-    let dir = fs::directory(&f.i.game(), false).unwrap();
+    let dir = fs::directory(&f.i.game_dir(), false).unwrap();
     let lock = fs::Lock::at(&dir, "test.lock").unwrap();
     assert!(fs::Lock::at(&dir, "test.lock").is_err());
     drop(lock);
@@ -367,12 +384,12 @@ fn links_and_parent_traversal_never_touch_outside() {
     let outside = f.temp.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("data.txt"), b"keep").unwrap();
-    std::fs::remove_dir(f.i.game().join("bin")).unwrap();
-    symlink(&outside, f.i.game().join("bin")).unwrap();
-    assert!(fs::directory(&f.i.game().join("bin"), false).is_err());
-    let plan = manifest::plan(&f.i.game(), &f.raw, 55).unwrap();
+    std::fs::remove_dir(f.i.game_dir().join("bin")).unwrap();
+    symlink(&outside, f.i.game_dir().join("bin")).unwrap();
+    assert!(fs::directory(&f.i.game_dir().join("bin"), false).is_err());
+    let plan = manifest::plan(czn(), &f.i.game_dir(), &f.raw, 55).unwrap();
     assert_eq!(plan["blocked"], true);
-    let mut tx = transaction::Transaction::new(&f.i.game(), &f.work).unwrap();
+    let mut tx = transaction::Transaction::new(czn(), &f.i.game_dir(), &f.work).unwrap();
     assert!(tx.apply(&f.raw, 55, &f.receipt, None, |_| Ok(())).is_err());
     assert_eq!(std::fs::read(outside.join("data.txt")).unwrap(), b"keep");
     let root = fs::directory(f.temp.path(), false).unwrap();
@@ -390,31 +407,37 @@ fn gzip_cached_stage_validates_compressed_and_expanded() {
         content.len() as u64,
         packed.len() as u64,
     );
-    let item = manifest::parse(&raw, 55).unwrap().remove(0);
+    let item = manifest::parse(czn(), &raw, 55).unwrap().remove(0);
     let folder = f.temp.path().join("package");
     fs::directory(&folder, true).unwrap();
     fs::atomic(&folder.join("download.gz"), &packed).unwrap();
     let flag = AtomicBool::new(false);
-    let output = download::stage(&item, &folder, &flag, |_, _| {}).unwrap();
+    let output = download::stage(czn(), &item, &folder, &flag, |_, _| {}).unwrap();
     assert_eq!(std::fs::read(output).unwrap(), content);
     std::fs::write(folder.join("verified.bin"), b"corrupt").unwrap();
     let mut item = item;
     item["md5"] = json!("a".repeat(32));
-    assert!(download::stage(&item, &folder, &flag, |_, _| {}).is_err());
+    assert!(download::stage(czn(), &item, &folder, &flag, |_, _| {}).is_err());
     assert!(!folder.join("verified.bin").exists());
     assert!(!folder.join("expanded.tmp").exists());
 }
 #[test]
 fn cancelled_stage_never_modifies_game() {
     let f = fixture();
-    let item = manifest::parse(&f.raw, 55).unwrap().remove(0);
+    let item = manifest::parse(czn(), &f.raw, 55).unwrap().remove(0);
     let flag = AtomicBool::new(true);
     assert!(
-        download::stage(&item, &f.temp.path().join("package"), &flag, |_, _| {})
-            .unwrap_err()
-            .cancelled
+        download::stage(
+            czn(),
+            &item,
+            &f.temp.path().join("package"),
+            &flag,
+            |_, _| {}
+        )
+        .unwrap_err()
+        .cancelled
     );
-    assert!(!f.i.game().join("bin/data.txt").exists());
+    assert!(!f.i.game_dir().join("bin/data.txt").exists());
 }
 #[test]
 fn runtime_files_require_complete_versioned_tree() {
@@ -558,14 +581,14 @@ fn rpc_unknown_action_and_no_session_have_no_effect() {
         engine::Engine::dispatch(&shared, "launch", &json!({}))["connected"],
         false
     );
-    assert!(!f.i.game().join("bin/data.txt").exists());
+    assert!(!f.i.game_dir().join("bin/data.txt").exists());
     *install::TEST_LOCATION.lock().unwrap() = None;
 }
 #[test]
 fn uninstall_confirmation_rejected_before_trash() {
     let f = fixture();
     assert!(engine::uninstall(&f.i, "wrong path").is_err());
-    assert!(f.i.game().exists());
+    assert!(f.i.game_dir().exists());
 }
 #[test]
 fn native_http_never_sends_tokens_to_unapproved_destinations() {
@@ -633,7 +656,7 @@ fn rpc_background_version_rotation_and_privacy() {
             });
         }
         assert_eq!(headers["Authorization"], "bearer PRIVATE_NEW");
-        Ok(json!({"live_version":55,"live_project_url":manifest::default_url(55)}))
+        Ok(json!({"live_version":55,"live_project_url":manifest::default_url(czn(), 55).unwrap()}))
     });
     {
         let mut e = shared.lock().unwrap();
@@ -1080,4 +1103,80 @@ mod stove_codes {
             .to_string()
             .contains("SECRET"));
     }
+}
+
+fn synthetic(extra: &str) -> &'static games::Game {
+    let text = format!(
+        r#"{{"games":[{{"id":"synthetic","stove_id":"STOVE_SYNTHETIC","title":"Synthetic",
+        "brand":{{"publisher":"P","hero":["S"],"artwork":"/s.webp","tagline":{{"en":"a","es":"b"}}}}{extra}}}]}}"#
+    );
+    Box::leak(Box::new(games::parse(&text).unwrap().games.remove(0)))
+}
+const SYNTHETIC_INSTALL: &str = r#","install":{"folder":"SyntheticGame","loader":"bin/loader.exe","sdk":"bin/Sdk.dll",
+    "boot_files":["bin/sdk.dll","bin/loader.exe"],"cdn":"synthetic-dl.example.com",
+    "sdk_fresh_install":"1111111111111111111111111111111111111111111111111111111111111111",
+    "sdk_supported":["1111111111111111111111111111111111111111111111111111111111111111"],
+    "process_hints":["syntheticgame"],"upf":{"locale":"en","type_code":2},
+    "manifest_format":"dpms-v1","launch":"stove-loader-shield","dependencies":[]}"#;
+
+#[test]
+fn install_only_paths_report_not_supported_for_news_only_games() {
+    let news_only = synthetic("");
+    let temp = tempfile::tempdir().unwrap();
+    for error in [
+        install::Installation::discover_for(news_only, temp.path()).err(),
+        install::Installation::fresh_for(news_only, temp.path()).err(),
+        manifest::url(news_only, "https://x.example/a", 1).err(),
+        manifest::default_url(news_only, 1).err(),
+        manifest::fetch(news_only, 1, None).err(),
+        manifest::parse(news_only, b"{}", 1).err(),
+        download::package_url(news_only, &json!({"build":1,"chunk":1,"startpos":0})).err(),
+    ] {
+        assert_eq!(error.unwrap().key, "errors.install.notSupported");
+    }
+}
+
+#[test]
+fn a_second_game_gets_its_own_paths_hosts_and_identity() {
+    let game = synthetic(SYNTHETIC_INSTALL);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("prefix/drive_c/Smilegate");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(temp.path().join("prefix/system.reg"), b"x").unwrap();
+    let i = install::Installation::discover_for(game, &root).unwrap();
+    assert_eq!(i.game_dir(), root.join("Games/SyntheticGame"));
+    assert!(!i
+        .game_dir()
+        .starts_with(czn().install.as_ref().unwrap().folder.as_str()));
+    let own = "/game/dpms_STOVE_SYNTHETIC/STOVE_SYNTHETIC_7.json";
+    assert_eq!(
+        manifest::default_url(game, 7).unwrap(),
+        format!("https://synthetic-dl.example.com{own}")
+    );
+    assert!(manifest::url(game, &format!("https://synthetic-dl.example.com{own}"), 7).is_ok());
+    // The first game's CDN and manifest path are not valid for the second game, and vice versa.
+    let foreign = format!("https://{}{own}", cdn());
+    assert!(manifest::url(game, &foreign, 7).is_err());
+    let czn_path = format!("/game/dpms_{0}/{0}_7.json", czn().stove_id);
+    assert!(manifest::url(
+        game,
+        &format!("https://synthetic-dl.example.com{czn_path}"),
+        7
+    )
+    .is_err());
+    assert!(manifest::url(czn(), &format!("https://synthetic-dl.example.com{own}"), 7).is_err());
+    // Manifest identity follows the game's stove id.
+    let raw = serde_json::to_vec(&json!({"service_code":"STOVE_SYNTHETIC","version_no":7,"files":[],"extract_size":"0","packed_size":"0","startpos":0})).unwrap();
+    assert!(manifest::parse(game, &raw, 7).is_ok());
+    assert!(manifest::parse(czn(), &raw, 7).is_err());
+    assert!(
+        download::package_url(game, &json!({"build":7,"chunk":1,"startpos":0}))
+            .unwrap()
+            .starts_with("https://synthetic-dl.example.com/game/dpms_STOVE_SYNTHETIC/")
+    );
+    assert!(game.install().unwrap().sdk_supported(&"1".repeat(64)));
+    assert!(!game
+        .install()
+        .unwrap()
+        .sdk_supported(&czn().install.as_ref().unwrap().sdk_fresh_install));
 }

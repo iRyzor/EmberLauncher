@@ -1,11 +1,34 @@
-use crate::{fs, require, Error, Result, GAME};
+use crate::{
+    fs,
+    games::{Game, ManifestFormat},
+    require, Error, Result,
+};
 use cap_fs_ext::DirExt;
 use serde_json::{json, Value};
 use std::{collections::HashSet, io::Read};
 use unicode_casefold::UnicodeCaseFold;
 pub const LIMIT: usize = 8 * 1024 * 1024;
-pub const CDN: &str = "chaoszero-dl.game.onstove.com";
-pub fn url(raw: &str, version: u64) -> Result<String> {
+/// Path of the version manifest on the CDN; the layout belongs to the manifest format.
+fn manifest_path(game: &Game, version: u64) -> Result<String> {
+    Ok(match game.install()?.manifest_format {
+        ManifestFormat::DpmsV1 => {
+            format!("/game/dpms_{id}/{id}_{version}.json", id = game.stove_id)
+        }
+    })
+}
+/// Directory holding packages for the game on the CDN.
+pub fn package_root(game: &Game) -> Result<String> {
+    Ok(match game.install()?.manifest_format {
+        ManifestFormat::DpmsV1 => format!(
+            "https://{}/game/dpms_{}",
+            game.install()?.cdn,
+            game.stove_id
+        ),
+    })
+}
+pub fn url(game: &Game, raw: &str, version: u64) -> Result<String> {
+    let cdn = game.install()?.cdn.as_str();
+    let path = manifest_path(game, version)?;
     require(
         raw.len() <= 8192 && !raw.contains('\\') && !raw.chars().any(|c| c <= ' ' || c == '\x7f'),
         "errors.stove.invalidVersionManifest",
@@ -14,23 +37,28 @@ pub fn url(raw: &str, version: u64) -> Result<String> {
         .map_err(|_| Error::new("errors.stove.unexpectedManifestAddress"))?;
     require(
         matches!(u.scheme(), "http" | "https")
-            && u.host_str() == Some(CDN)
+            && u.host_str() == Some(cdn)
             && u.username().is_empty()
             && u.password().is_none()
             && u.fragment().is_none()
             && u.port_or_known_default() == Some(if u.scheme() == "https" { 443 } else { 80 })
-            && u.path() == format!("/game/dpms_{GAME}/{GAME}_{version}.json"),
+            && u.path() == path,
         "errors.stove.unexpectedManifestAddress",
     )?;
     u.set_scheme("https")
         .map_err(|_| Error::new("errors.manifest.invalid"))?;
     Ok(u.to_string())
 }
-pub fn default_url(version: u64) -> String {
-    format!("https://{CDN}/game/dpms_{GAME}/{GAME}_{version}.json")
+pub fn default_url(game: &Game, version: u64) -> Result<String> {
+    Ok(format!(
+        "https://{}{}",
+        game.install()?.cdn,
+        manifest_path(game, version)?
+    ))
 }
-pub fn fetch(version: u64, location: Option<&str>) -> Result<Vec<u8>> {
-    let url = url(location.unwrap_or(&default_url(version)), version)?;
+pub fn fetch(game: &Game, version: u64, location: Option<&str>) -> Result<Vec<u8>> {
+    let default = default_url(game, version)?;
+    let url = url(game, location.unwrap_or(&default), version)?;
     let client = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
@@ -93,11 +121,17 @@ fn integer(v: &Value) -> Result<u64> {
         })
         .ok_or_else(|| Error::new("errors.manifest.invalidMetadata"))
 }
-pub fn parse(raw: &[u8], version: u64) -> Result<Vec<Value>> {
+pub fn parse(game: &Game, raw: &[u8], version: u64) -> Result<Vec<Value>> {
+    match game.install()?.manifest_format {
+        ManifestFormat::DpmsV1 => parse_dpms_v1(game, raw, version),
+    }
+}
+fn parse_dpms_v1(game: &Game, raw: &[u8], version: u64) -> Result<Vec<Value>> {
     require(raw.len() <= LIMIT, "errors.manifest.tooLarge")?;
     let value: Value = serde_json::from_slice(raw)?;
     require(
-        value["service_code"] == GAME && value["version_no"].as_u64() == Some(version),
+        value["service_code"] == game.stove_id.as_str()
+            && value["version_no"].as_u64() == Some(version),
         "errors.manifest.unexpectedIdentity",
     )?;
     let files = value["files"]
@@ -240,9 +274,9 @@ fn inspect(root: &cap_std::fs::Dir, item: &Value) -> Result<&'static str> {
         Err(_) => Ok("changed_during_check"),
     }
 }
-pub fn plan(game: &std::path::Path, raw: &[u8], version: u64) -> Result<Value> {
-    let mut entries = parse(raw, version)?;
-    let dir = fs::directory(game, false)?;
+pub fn plan(game: &Game, directory: &std::path::Path, raw: &[u8], version: u64) -> Result<Value> {
+    let mut entries = parse(game, raw, version)?;
+    let dir = fs::directory(directory, false)?;
     let mut download = 0u64;
     let mut staging = 0u64;
     let mut blocked = false;
@@ -263,7 +297,7 @@ pub fn plan(game: &std::path::Path, raw: &[u8], version: u64) -> Result<Value> {
         }
     }
     Ok(
-        json!({"game_id":GAME,"reference_version":version,"remote_latest_checked":false,"read_only":true,"coverage":"DPMS distribution files only","manifest_sha256":fs::sha(raw),"download_bytes":download,"staging_bytes":staging,"blocked":blocked,"entries":entries}),
+        json!({"game_id":game.stove_id,"reference_version":version,"remote_latest_checked":false,"read_only":true,"coverage":"DPMS distribution files only","manifest_sha256":fs::sha(raw),"download_bytes":download,"staging_bytes":staging,"blocked":blocked,"entries":entries}),
     )
 }
 pub fn verified(path: &std::path::Path, size: u64, hash: &str) -> Result<bool> {

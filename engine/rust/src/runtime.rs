@@ -1,5 +1,6 @@
 use crate::{
     fs,
+    games::Dependency,
     install::{cache, Installation},
     now, processes, require, Error, Result,
 };
@@ -223,7 +224,7 @@ pub fn run(command: &mut Command, seconds: u64) -> Result<ExitStatus> {
     }
 }
 pub fn probe(i: &Installation, runner: &str, helper: &Path) -> Option<String> {
-    let sdk = i.game().join("bin/WebView2Loader.dll");
+    let sdk = i.game_dir().join("bin/WebView2Loader.dll");
     if !sdk.is_file() {
         return None;
     }
@@ -313,12 +314,19 @@ pub(crate) fn files_in(folders: &[PathBuf]) -> bool {
     })
 }
 pub fn require_runtime(i: &Installation, runner: &str, helper: &Path) -> Result<()> {
-    let ready = if i.game().join("bin/WebView2Loader.dll").is_file() {
-        probe(i, runner, helper).is_some()
-    } else {
-        files(i)
-    };
-    require(ready, "errors.runtime.webview2NotDetected")
+    for dependency in &i.install.dependencies {
+        match dependency {
+            Dependency::Webview2 => {
+                let ready = if i.game_dir().join("bin/WebView2Loader.dll").is_file() {
+                    probe(i, runner, helper).is_some()
+                } else {
+                    files(i)
+                };
+                require(ready, "errors.runtime.webview2NotDetected")?;
+            }
+        }
+    }
+    Ok(())
 }
 fn allowed(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
@@ -419,7 +427,27 @@ fn installer(progress: &mut impl FnMut(Value)) -> Result<PathBuf> {
     let _ = dir.remove_file(name);
     result
 }
+/// Installs every runtime component the game declares and merges the reports.
 pub fn prepare(
+    i: &Installation,
+    runner: &str,
+    helper: &Path,
+    mut progress: impl FnMut(Value),
+) -> Result<Value> {
+    let mut report = json!({"runtime_ready":true,"runtime_installed":false});
+    for dependency in &i.install.dependencies {
+        match dependency {
+            Dependency::Webview2 => {
+                let part = prepare_webview2(i, runner, helper, &mut progress)?;
+                for (key, value) in part.as_object().cloned().unwrap_or_default() {
+                    report[key] = value;
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+fn prepare_webview2(
     i: &Installation,
     runner: &str,
     helper: &Path,
@@ -429,7 +457,7 @@ pub fn prepare(
     let dir = fs::directory(&i.prefix, false)?;
     let _lock = fs::Lock::at(&dir, ".ember-runtime.lock")?;
     processes::idle(i)?;
-    let has_sdk = i.game().join("bin/WebView2Loader.dll").is_file();
+    let has_sdk = i.game_dir().join("bin/WebView2Loader.dll").is_file();
     let ready = if has_sdk {
         probe(i, runner, helper).is_some()
     } else {

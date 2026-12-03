@@ -39,6 +39,13 @@ import { getVersion } from "@tauri-apps/api/app";
 import "./style.css";
 import { games, type Game } from "./games";
 import { NewsPanel } from "./NewsPanel";
+
+// The engine manages a single installation, which belongs to the first catalog
+// entry until per-game installations exist.
+const engineGame: Game = games[0];
+// The game's key art feeds the `--game-art` custom property used by style.css.
+const artStyle = (game: Game) =>
+  ({ "--game-art": `url("${game.artwork}")` }) as React.CSSProperties;
 const initial: Snapshot = {
   phase: "loading",
   detail: { key: "state.connectingToLauncher" },
@@ -323,7 +330,9 @@ function App() {
             >
               <Icon size={18} />
               {label}
-              {id === "library" && <span className="count">1</span>}
+              {id === "library" && (
+                <span className="count">{games.length}</span>
+              )}
               {id === "downloads" && state.updates?.update_available && (
                 <i className="dot" />
               )}
@@ -333,28 +342,32 @@ function App() {
         <div className="side-divider" />
         <div className="nav-label">
           {" "}
-          {t("library.gamesHeading")} <span>01</span>
+          {t("library.gamesHeading")}{" "}
+          <span>{String(games.length).padStart(2, "0")}</span>
         </div>
-        <button
-          className={
-            "game-nav" +
-            (page === "library" && selectedGame?.id === games[0].id
-              ? " active"
-              : "")
-          }
-          aria-current={
-            page === "library" && selectedGame?.id === games[0].id
-              ? "true"
-              : undefined
-          }
-          onClick={() => {
-            setSelectedGame(games[0]);
-            setPage("library");
-          }}
-        >
-          <div className="mini-art" />
-          <span>{games[0].title}</span>
-        </button>
+        {games.map((game) => (
+          <button
+            key={game.id}
+            className={
+              "game-nav" +
+              (page === "library" && selectedGame?.id === game.id
+                ? " active"
+                : "")
+            }
+            aria-current={
+              page === "library" && selectedGame?.id === game.id
+                ? "true"
+                : undefined
+            }
+            onClick={() => {
+              setSelectedGame(game);
+              setPage("library");
+            }}
+          >
+            <div className="mini-art" style={artStyle(game)} />
+            <span>{game.title}</span>
+          </button>
+        ))}
         <div className="sidebar-bottom">
           <div className="launcher-note">
             <Flame size={12} aria-hidden="true" /> {t("about.standalone")}
@@ -474,12 +487,14 @@ function App() {
                 <h1>{t("nav.library")}</h1>
               )}
               <span className="library-filter">
-                {t("library.oneGameAvailable")}
+                {games.length === 1
+                  ? t("library.oneGameAvailable")
+                  : t("library.manyGamesAvailable", { count: games.length })}
               </span>
             </div>
             {selectedGame ? (
               <>
-                <section className="hero">
+                <section className="hero" style={artStyle(selectedGame)}>
                   <div className="hero-art" />
                   <div className="hero-shade" />
                   <div className="hero-top">
@@ -495,15 +510,18 @@ function App() {
                     </span>
                   </div>
                   <div className="hero-copy">
-                    <div className="game-kicker">
-                      SMILEGATE · SUPER CREATIVE
-                    </div>
+                    <div className="game-kicker">{selectedGame.publisher}</div>
                     <h2>
-                      CHAOS ZERO
-                      <br />
-                      NIGHTMARE
+                      {selectedGame.hero.map((line, index) => (
+                        <React.Fragment key={line}>
+                          {index > 0 && <br />}
+                          {line}
+                        </React.Fragment>
+                      ))}
                     </h2>
-                    <p>{t("library.tagline")}</p>
+                    <p>
+                      {selectedGame.tagline[locale] ?? selectedGame.tagline.en}
+                    </p>
                     <div className="hero-actions">
                       <button
                         className="play primary"
@@ -726,10 +744,10 @@ function App() {
                 {t("updates.checkVersion")}{" "}
               </button>
             </div>
-            <section className="update-card">
+            <section className="update-card" style={artStyle(engineGame)}>
               <div className="update-art" />
               <div className="update-info">
-                <span className="eyebrow">CHAOS ZERO NIGHTMARE</span>
+                <span className="eyebrow">{engineGame.hero.join(" ")}</span>
                 <h2>
                   {state.updates
                     ? state.fresh_destination
@@ -738,7 +756,7 @@ function App() {
                         ? t("updates.updateAvailable")
                         : t("updates.upToDate")
                     : state.fresh_destination
-                      ? t("install.title")
+                      ? t("install.title", { game: engineGame.title })
                       : t("updates.checkGameVersion")}
                 </h2>
                 <p>
@@ -1528,8 +1546,13 @@ function App() {
             <span className="modal-icon">
               <Download size={26} />
             </span>
-            <h2 id="setup-title">{t("install.title")}</h2>
-            <p id="setup-description"> {t("install.setupDescription")} </p>
+            <h2 id="setup-title">
+              {t("install.title", { game: engineGame.title })}
+            </h2>
+            <p id="setup-description">
+              {" "}
+              {t("install.setupDescription", { game: engineGame.title })}{" "}
+            </p>
             <ol className="setup-steps">
               <li>{t("install.prepareLocation")}</li>
               <li>{t("auth.signInWithQr")}</li>

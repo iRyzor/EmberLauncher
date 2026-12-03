@@ -2,8 +2,9 @@
 use crate::{
     auth::{self, Session},
     fs,
+    games::{Game, LaunchStrategy},
     install::Installation,
-    msg, require, runtime, sdk_supported, Error, Result, GAME,
+    msg, require, runtime, Error, Result,
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -21,8 +22,10 @@ use std::{
 use zeroize::Zeroizing;
 const NETWORK_ERROR: &str = "errors.launch.wineNetworkService";
 
-fn information(tokens: &Value, received: u64) -> Value {
-    let mut info = json!({"game_id":GAME,"access_token":tokens["access_token"],"refresh_token":tokens["refresh_token"],"env":"live","gds_isdefault_yn":"n","gds_nation":"DO","gds_regulation":"ETC","gds_timezone":"America/Santo_Domingo","gds_utcoffset":"-240","language":"en"});
+/// `gds` is the user's `Region::gds()` value, the same context sent with every HTTP request.
+fn information(game: &Game, gds: &Value, tokens: &Value, received: u64) -> Value {
+    // Region comes from the user; the client language stays English as before.
+    let mut info = json!({"game_id":game.stove_id,"access_token":tokens["access_token"],"refresh_token":tokens["refresh_token"],"env":"live","gds_isdefault_yn":"n","gds_nation":gds["nation"],"gds_regulation":gds["regulation"],"gds_timezone":gds["timezone"],"gds_utcoffset":gds["utc_offset"].to_string(),"language":"en"});
     for (source, target) in [
         ("expire_in", "expire_in"),
         ("member_no", "member_no"),
@@ -53,8 +56,8 @@ impl Drop for Handshake {
     }
 }
 impl Handshake {
-    fn new(mut tokens: Value, received: u64) -> Result<Self> {
-        let mut info = information(&tokens, received);
+    fn new(game: &Game, gds: &Value, mut tokens: Value, received: u64) -> Result<Self> {
+        let mut info = information(game, gds, &tokens, received);
         auth::wipe(&mut tokens);
         let raw = Zeroizing::new(serde_json::to_vec(&info)?);
         auth::wipe(&mut info);
@@ -154,10 +157,11 @@ impl Launcher {
         runner: String,
         helper: std::path::PathBuf,
         tokens: Value,
+        gds: Value,
     ) -> Result<Self> {
-        let sdk = i.game().join("bin/BaseSDK.dll");
+        let sdk = i.game_dir().join(&i.install.sdk);
         require(
-            sdk_supported(&fs::hash_path(&sdk, false)?),
+            i.install.sdk_supported(&fs::hash_path(&sdk, false)?),
             "errors.launch.installedSdkNeedsProfile",
         )?;
         i.executable()?;
@@ -192,9 +196,9 @@ impl Launcher {
                 }
             }
         }
-        let lock = fs::Lock::game(&i.game())?;
+        let lock = fs::Lock::game(&i.game_dir())?;
         require(
-            sdk_supported(&fs::hash_path(&sdk, false)?),
+            i.install.sdk_supported(&fs::hash_path(&sdk, false)?),
             "errors.launch.sdkChangedBeforeStart",
         )?;
         let state = Arc::new(Mutex::new(
@@ -210,15 +214,10 @@ impl Launcher {
             let received = tokens.0["_received_at_ms"]
                 .as_u64()
                 .unwrap_or((crate::now() * 1000.0) as u64);
-            let result = worker(
-                &i,
-                &runner,
-                &helper,
-                std::mem::take(&mut tokens.0),
-                received,
-                &local_state,
-                &local_stop,
-            );
+            let result = Handshake::new(i.game, &gds, std::mem::take(&mut tokens.0), received)
+                .and_then(|handshake| {
+                    worker(&i, &runner, &helper, handshake, &local_state, &local_stop)
+                });
             if result.is_err() && !local_stop.load(Ordering::Relaxed) {
                 let detail = if result
                     .as_ref()
@@ -298,13 +297,14 @@ fn worker(
     i: &Installation,
     runner: &str,
     helper: &Path,
-    tokens: Value,
-    received: u64,
+    mut handshake: Handshake,
     state: &Arc<Mutex<Value>>,
     stop: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut handshake = Handshake::new(tokens, received)?;
-    let pipe = format!(r"\\.\pipe\15BADE76-0E87-422B-A75B-B2049FE5F5F5\{GAME}");
+    let pipe = format!(
+        r"\\.\pipe\15BADE76-0E87-422B-A75B-B2049FE5F5F5\{}",
+        i.game.stove_id
+    );
     let mut command = runtime::command(runner, &i.prefix, helper);
     command
         .args([&pipe, "300"])
@@ -375,11 +375,15 @@ fn worker(
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
-    let mut command = runtime::command(runner, &i.prefix, i.windows(&i.executable()?)?);
-    command
-        .arg(r"bin\ssr-stove-shield.exe")
-        .current_dir(i.game());
-    let mut game = command.spawn()?;
+    let mut game = match i.install.launch {
+        LaunchStrategy::StoveLoaderShield => {
+            let mut command = runtime::command(runner, &i.prefix, i.windows(&i.executable()?)?);
+            command
+                .arg(r"bin\ssr-stove-shield.exe")
+                .current_dir(i.game_dir());
+            command.spawn()?
+        }
+    };
     status(
         state,
         "launch_waiting_sdk",
@@ -493,6 +497,8 @@ mod network_tests {
         let installation = Installation {
             root: temp.path().join("absent-library"),
             prefix: temp.path().to_owned(),
+            game: crate::games::primary(),
+            install: crate::games::primary().install().unwrap(),
         };
         let state = Arc::new(Mutex::new(json!({})));
         let stop = Arc::new(AtomicBool::new(false));
@@ -500,8 +506,13 @@ mod network_tests {
             &installation,
             runner.to_str().unwrap(),
             &temp.path().join("helper.exe"),
-            json!({"access_token":"synthetic-access", "refresh_token":"synthetic-refresh"}),
-            0,
+            Handshake::new(
+                installation.game,
+                &json!({"nation":"US","regulation":"ETC","timezone":"Etc/UTC","utc_offset":0,"lang":"en"}),
+                json!({"access_token":"synthetic-access", "refresh_token":"synthetic-refresh"}),
+                0,
+            )
+            .unwrap(),
             &state,
             &stop,
         )
@@ -511,5 +522,48 @@ mod network_tests {
         assert!(!error.to_string().contains("1058"));
         assert!(!error.to_string().contains("synthetic"));
         assert!(!installation.root.exists());
+    }
+}
+
+#[cfg(test)]
+mod information_tests {
+    use super::*;
+
+    #[test]
+    fn sdk_information_uses_the_users_region_and_the_games_id() {
+        let game = crate::games::primary();
+        let gds = json!({"is_default":false,"nation":"ES","regulation":"ETC","timezone":"Europe/Madrid","utc_offset":60,"lang":"es"});
+        let info = information(
+            game,
+            &gds,
+            &json!({"access_token":"a","refresh_token":"r"}),
+            0,
+        );
+        assert_eq!(info["game_id"], game.stove_id.as_str());
+        assert_eq!(info["gds_nation"], "ES");
+        assert_eq!(info["gds_timezone"], "Europe/Madrid");
+        assert_eq!(info["gds_utcoffset"], "60");
+        assert_eq!(info["gds_regulation"], "ETC");
+        assert_eq!(info["language"], "en");
+        let west = json!({"nation":"US","regulation":"ETC","timezone":"America/New_York","utc_offset":-300,"lang":"en"});
+        assert_eq!(
+            information(game, &west, &json!({}), 0)["gds_utcoffset"],
+            "-300"
+        );
+        let text = info.to_string();
+        assert!(!text.contains("DO") && !text.contains("Santo_Domingo"));
+    }
+
+    #[test]
+    fn region_context_feeds_the_information_fields() {
+        let region = crate::region::Region {
+            country: "DE".into(),
+            language: "de-DE".into(),
+        };
+        let gds = region.gds().unwrap();
+        let info = information(crate::games::primary(), &gds, &json!({}), 0);
+        assert_eq!(info["gds_nation"], "DE");
+        assert_eq!(info["language"], "en");
+        assert_eq!(info["gds_utcoffset"], "0");
     }
 }

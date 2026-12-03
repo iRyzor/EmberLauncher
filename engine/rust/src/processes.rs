@@ -86,7 +86,7 @@ pub fn identity(pid: u32) -> Result<u64> {
     }
 }
 pub fn scan(installation: &Installation) -> Result<BTreeMap<u32, u64>> {
-    let game = installation.game();
+    let game = installation.game_dir();
     let native = norm(&format!("{}/", game.display()));
     let windows = norm(&format!("{}/", installation.windows(&game)?));
     let mut found = BTreeMap::new();
@@ -205,7 +205,19 @@ pub fn idle(installation: &Installation) -> Result<()> {
             installation.prefix.as_os_str().as_bytes(),
         ]
         .concat();
-        let mapped = [installation.game().as_os_str().as_bytes(), b"/"].concat();
+        let mapped = [installation.game_dir().as_os_str().as_bytes(), b"/"].concat();
+        // Platform processes plus the game's own command-line markers.
+        let hints: Vec<Vec<u8>> = [b"ssr-stove".as_slice(), b"stoveupdater", b"stove.exe"]
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .chain(
+                installation
+                    .install
+                    .process_hints
+                    .iter()
+                    .map(|h| h.to_ascii_lowercase().into_bytes()),
+            )
+            .collect();
         for entry in std::fs::read_dir("/proc")? {
             let path = entry?.path();
             if !path
@@ -225,14 +237,9 @@ pub fn idle(installation: &Installation) -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => return Err(Error::new("errors.processes.inUseCheckFailed")),
             };
-            let candidate = [
-                b"chaoszeronightmare".as_slice(),
-                b"ssr-stove",
-                b"stoveupdater",
-                b"stove.exe",
-            ]
-            .iter()
-            .any(|n| command.windows(n.len()).any(|p| p == *n));
+            let candidate = hints
+                .iter()
+                .any(|n| command.windows(n.len()).any(|p| p == n.as_slice()));
             if candidate {
                 match std::fs::read(path.join("environ")) {
                     Ok(e) => require(

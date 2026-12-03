@@ -1,4 +1,4 @@
-use crate::{fs, install::Installation, manifest, require, Error, Result, GAME};
+use crate::{fs, games::Game, install::Installation, manifest, require, Error, Result};
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use md5::{Digest, Md5};
 use serde_json::{json, Value};
@@ -15,7 +15,7 @@ pub fn cancel(flag: &AtomicBool) -> Result<()> {
         Ok(())
     }
 }
-pub fn package_url(item: &Value) -> Result<String> {
+pub fn package_url(game: &Game, item: &Value) -> Result<String> {
     let build = item["build"]
         .as_u64()
         .ok_or_else(|| Error::new("errors.download.invalidCoordinate"))?;
@@ -30,12 +30,10 @@ pub fn package_url(item: &Value) -> Result<String> {
     } else {
         format!("v{build}/{chunk}.gz")
     };
-    Ok(format!(
-        "https://{}/game/dpms_{GAME}/{suffix}",
-        manifest::CDN
-    ))
+    Ok(format!("{}/{suffix}", manifest::package_root(game)?))
 }
 pub fn stage(
+    game: &Game,
     item: &Value,
     folder: &Path,
     flag: &AtomicBool,
@@ -84,7 +82,7 @@ pub fn stage(
         }
         progress(offset, total);
         let mut request = client
-            .get(package_url(item)?)
+            .get(package_url(game, item)?)
             .header("Accept-Encoding", "identity");
         if offset > 0 {
             request = request.header("Range", format!("bytes={offset}-"));
@@ -193,7 +191,7 @@ pub fn stage(
     result
 }
 pub fn pending(installation: Option<&Installation>, staging: &Path) -> Option<Value> {
-    let game = installation?.game();
+    let game = installation?.game_dir();
     for folder in std::fs::read_dir(staging).ok()?.flatten() {
         if !folder.file_name().to_string_lossy().starts_with("update-") {
             continue;
@@ -221,26 +219,26 @@ pub fn prepare(
     let installed = published["distribution_version"].as_u64().unwrap_or(0);
     require(version >= installed, "errors.download.downgradeNotAllowed")?;
     require(
-        !destination.starts_with(i.game()),
+        !destination.starts_with(i.game_dir()),
         "errors.download.tempOutsideGame",
     )?;
     cancel(flag)?;
     progress(json!({"phase":"manifest","downloaded_bytes":0,"total_bytes":0}));
-    let raw = manifest::fetch(version, published["project_url"].as_str())?;
+    let raw = manifest::fetch(i.game, version, published["project_url"].as_str())?;
     cancel(flag)?;
-    let fresh = !i.game().exists();
+    let fresh = !i.game_dir().exists();
     let mut plan = if fresh {
         let dir = fs::directory(destination, true)?;
         drop(dir);
         let empty = tempfile::Builder::new()
             .prefix("empty-")
             .tempdir_in(destination)?;
-        manifest::plan(empty.path(), &raw, version)?
+        manifest::plan(i.game, empty.path(), &raw, version)?
     } else {
-        manifest::plan(&i.game(), &raw, version)?
+        manifest::plan(i.game, &i.game_dir(), &raw, version)?
     };
     require(plan["blocked"] == false, "errors.download.lockedFiles")?;
-    let game = i.game();
+    let game = i.game_dir();
     let key = fs::sha(&[game.to_string_lossy().as_bytes(), b"\0", raw.as_slice()].concat());
     let work = destination.join(format!("update-{key}"));
     let dir = fs::directory(&work, true)?;
@@ -270,7 +268,7 @@ pub fn prepare(
         let metadata=format!("{{\"build\": {}, \"chunk\": {}, \"md5\": \"{}\", \"packed_md5\": \"{}\", \"packed_size\": {}, \"size\": {}, \"startpos\": {}}}",item["build"],item["chunk"],item["md5"].as_str().unwrap(),item["packed_md5"].as_str().unwrap(),item["packed_size"],item["size"],item["startpos"]);
         let key = fs::sha(metadata.as_bytes());
         let package = work.join(format!("package-{key}"));
-        let output = stage(item, &package, flag, |received, _| {
+        let output = stage(i.game, item, &package, flag, |received, _| {
             progress(
                 json!({"phase":"download","downloaded_bytes":completed+received,"total_bytes":plan["download_bytes"],"package_index":index+1,"package_count":items.len(),"path":item["path"]}),
             )

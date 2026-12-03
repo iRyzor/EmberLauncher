@@ -18,15 +18,6 @@ import {
 import { newsContent, allowedNewsImage } from "./newsContent";
 import type { Game } from "./games";
 
-// Stable category ids emitted by the engine, plus the local "all" filter.
-const newsCategories = [
-  "all",
-  "announcements",
-  "updates",
-  "incidents",
-  "teamNotes",
-];
-
 export function NewsPanel({ game }: { game: Game }) {
   const locale = useLocale();
   const date = (ms: number) =>
@@ -189,7 +180,7 @@ export function NewsPanel({ game }: { game: Game }) {
             role="group"
             aria-label={t("news.categoriesLabel")}
           >
-            {newsCategories.map((id) => (
+            {["all", ...game.categories].map((id) => (
               <button
                 key={id}
                 aria-pressed={category === id}

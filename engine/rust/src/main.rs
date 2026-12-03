@@ -28,7 +28,12 @@ fn run() -> Result<()> {
             std::path::Path::new(&args[1]),
             ember_engine::manifest::LIMIT,
         )?;
-        let plan = ember_engine::manifest::plan(std::path::Path::new(&args[0]), &raw, version)?;
+        let plan = ember_engine::manifest::plan(
+            ember_engine::games::primary(),
+            std::path::Path::new(&args[0]),
+            &raw,
+            version,
+        )?;
         println!("{}", plan);
         return Ok(());
     }

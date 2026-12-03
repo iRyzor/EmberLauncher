@@ -1,18 +1,28 @@
-use crate::{fs, require, Error, Result};
+use crate::{fs, games, require, Error, Result};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub struct Installation {
     pub root: PathBuf,
     pub prefix: PathBuf,
+    pub game: &'static games::Game,
+    /// The game's install data; creation fails for news-only games.
+    pub install: &'static games::Install,
 }
 impl Installation {
+    /// The single installation the engine manages today is the primary catalog game.
     pub fn discover(path: &Path) -> Result<Self> {
+        Self::discover_for(games::primary(), path)
+    }
+    pub fn discover_for(game: &'static games::Game, path: &Path) -> Result<Self> {
+        let install = game.install()?;
         let root = fs::physical(path)?;
         if cfg!(windows) {
             return Ok(Self {
                 prefix: root.clone(),
                 root,
+                game,
+                install,
             });
         }
         let prefix = root
@@ -20,20 +30,29 @@ impl Installation {
             .find(|p| p.join("drive_c").is_dir())
             .ok_or_else(|| Error::new("errors.install.mustBeInWinePrefix"))?
             .to_owned();
-        Ok(Self { root, prefix })
+        Ok(Self {
+            root,
+            prefix,
+            game,
+            install,
+        })
     }
-    pub fn game(&self) -> PathBuf {
-        self.root.join("Games/ChaosZeroNightmare")
+    pub fn game_dir(&self) -> PathBuf {
+        self.root.join("Games").join(&self.install.folder)
     }
     pub fn executable(&self) -> Result<PathBuf> {
-        let bin = self.game().join("bin");
+        let loader = Path::new(&self.install.loader);
+        let bin = self
+            .game_dir()
+            .join(loader.parent().unwrap_or(Path::new("")));
+        let name = loader.file_name().unwrap_or_default().to_string_lossy();
         let mut found = Vec::new();
         for entry in std::fs::read_dir(&bin)? {
             let p = entry?.path();
             if p.file_name()
                 .unwrap()
                 .to_string_lossy()
-                .eq_ignore_ascii_case("ucldr_chaoszeronightmare_gl_loader_x64.exe")
+                .eq_ignore_ascii_case(&name)
             {
                 found.push(p);
             }
@@ -55,7 +74,10 @@ impl Installation {
         ))
     }
     pub fn fresh(path: &Path) -> Result<Self> {
-        let result = Self::discover(path)?;
+        Self::fresh_for(games::primary(), path)
+    }
+    pub fn fresh_for(game: &'static games::Game, path: &Path) -> Result<Self> {
+        let result = Self::discover_for(game, path)?;
         if !cfg!(windows) {
             require(
                 result.root.starts_with(result.prefix.join("drive_c")),
@@ -67,7 +89,7 @@ impl Installation {
             )?;
         }
         require(
-            std::fs::symlink_metadata(result.game()).is_err(),
+            std::fs::symlink_metadata(result.game_dir()).is_err(),
             "errors.install.gameFolderExists",
         )?;
         Ok(result)
