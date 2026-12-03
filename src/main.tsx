@@ -27,6 +27,7 @@ import {
   CheckCircle2,
   AlertCircle,
   Trash2,
+  TriangleAlert,
 } from "lucide-react";
 import {
   request,
@@ -151,8 +152,17 @@ function App() {
     [gameEnvDefault, setGameEnvDefault] = useState(true),
     [newRoot, setNewRoot] = useState(""),
     [newPrefix, setNewPrefix] = useState(""),
-    [uninstallTarget, setUninstallTarget] = useState<string | null>(null);
+    [uninstallTarget, setUninstallTarget] = useState<string | null>(null),
+    // An experimental game waiting for the user's confirmation, with the
+    // request to send once it is given.
+    [experimentalAsk, setExperimentalAsk] = useState<{
+      game: Game;
+      run: () => void;
+    } | null>(null);
   const dialogRef = useRef<HTMLElement>(null);
+  const askRef = useRef<HTMLElement>(null);
+  // Experimental games confirmed during this session.
+  const acceptedExperimental = useRef(new Set<string>());
   const setupRequested = useRef(false);
   const restoreChecked = useRef(false);
   const inflight = useRef(false);
@@ -261,8 +271,29 @@ function App() {
       : t("library.availableToInstall");
   };
   // Game-scoped actions always say which game they are for.
-  const callGame = (action: string, extra?: Record<string, unknown>) =>
-    focus ? call(action, { game_id: focus.id, ...extra }) : Promise.resolve();
+  // Starting an install or a launch of an experimental game needs a
+  // confirmation once per session; the engine refuses it without one.
+  const callGame = (action: string, extra?: Record<string, unknown>) => {
+    if (!focus) return Promise.resolve();
+    if (
+      focus.experimental &&
+      ["launch", "bootstrap", "new_installation", "prepare"].includes(action)
+    ) {
+      const game = focus;
+      const send = () =>
+        call(action, { game_id: game.id, accept_experimental: true, ...extra });
+      if (acceptedExperimental.current.has(game.id)) return send();
+      setExperimentalAsk({
+        game,
+        run: () => {
+          acceptedExperimental.current.add(game.id);
+          void send();
+        },
+      });
+      return Promise.resolve();
+    }
+    return call(action, { game_id: focus.id, ...extra });
+  };
   useEffect(() => {
     setGameRunner(gs.runner_override ?? "");
     setGameEnv(gs.env_override ?? gs.env);
@@ -314,9 +345,9 @@ function App() {
     }
   }, [toast]);
   useEffect(() => {
-    if (!modal && !setup) return;
+    if (!modal && !setup && !experimentalAsk) return;
     const previous = document.activeElement as HTMLElement | null;
-    const dialog = dialogRef.current;
+    const dialog = (experimentalAsk ? askRef : dialogRef).current;
     const focusable = () =>
       Array.from(
         dialog?.querySelectorAll<HTMLElement>(
@@ -326,8 +357,11 @@ function App() {
     focusable()[0]?.focus();
     const handleKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        setModal(false);
-        setSetup(false);
+        if (experimentalAsk) setExperimentalAsk(null);
+        else {
+          setModal(false);
+          setSetup(false);
+        }
       }
       if (event.key !== "Tab") return;
       const elements = focusable();
@@ -358,7 +392,7 @@ function App() {
       document.removeEventListener("keydown", handleKey);
       previous?.focus();
     };
-  }, [modal, setup]);
+  }, [modal, setup, experimentalAsk]);
   useEffect(() => {
     if (
       !setupRequested.current ||
@@ -385,7 +419,7 @@ function App() {
   };
   return (
     <div className="app">
-      <aside className="sidebar" inert={modal || setup}>
+      <aside className="sidebar" inert={modal || setup || !!experimentalAsk}>
         <a
           className="brand"
           href="#"
@@ -458,7 +492,14 @@ function App() {
             <div className="mini-art" style={artStyle(game)} />
             <span>
               {game.title}
-              <small className="game-state">{gameNote(game)}</small>
+              <small className="game-state">
+                {gameNote(game)}
+                {game.experimental && (
+                  <b className="experimental-badge">
+                    {t("experimental.badge")}
+                  </b>
+                )}
+              </small>
             </span>
           </button>
         ))}
@@ -502,7 +543,7 @@ function App() {
           </button>
         </div>
       </aside>
-      <main inert={modal || setup}>
+      <main inert={modal || setup || !!experimentalAsk}>
         <header>
           <div className="breadcrumb">
             <span>{t("nav.yourSpaceTitle")}</span>
@@ -840,7 +881,14 @@ function App() {
                       />
                     )}
                     <div>
-                      <span>{gameNote(game)}</span>
+                      <span>
+                        {gameNote(game)}
+                        {game.experimental && (
+                          <b className="experimental-badge">
+                            {t("experimental.badge")}
+                          </b>
+                        )}
+                      </span>
                       <h2>{game.title}</h2>
                       <p>{t("library.cardDescription")}</p>
                       <ChevronRight size={20} />
@@ -1751,6 +1799,7 @@ function App() {
       )}
       {setup && (
         <div
+          inert={!!experimentalAsk}
           className="modal-backdrop"
           onClick={(event) => {
             if (event.target === event.currentTarget) setSetup(false);
@@ -1848,6 +1897,59 @@ function App() {
             >
               {" "}
               {t("install.alreadyInstalled")}{" "}
+            </button>
+          </section>
+        </div>
+      )}
+      {experimentalAsk && (
+        <div
+          className="modal-backdrop experimental-backdrop"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setExperimentalAsk(null);
+          }}
+        >
+          <section
+            ref={askRef}
+            className="modal setup-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="experimental-title"
+            aria-describedby="experimental-description"
+          >
+            <button
+              className="modal-close"
+              onClick={() => setExperimentalAsk(null)}
+              aria-label={t("common.cancel")}
+            >
+              <X size={20} />
+            </button>
+            <span className="modal-icon">
+              <TriangleAlert size={26} />
+            </span>
+            <h2 id="experimental-title">
+              {t("experimental.title", { game: experimentalAsk.game.title })}
+            </h2>
+            <p id="experimental-description">
+              {t("experimental.body", {
+                game: experimentalAsk.game.title,
+                anticheat: experimentalAsk.game.anticheat ?? "",
+              })}
+            </p>
+            <button
+              className="primary"
+              onClick={() => {
+                const { run } = experimentalAsk;
+                setExperimentalAsk(null);
+                run();
+              }}
+            >
+              {t("experimental.confirm")}
+            </button>
+            <button
+              className="setup-existing"
+              onClick={() => setExperimentalAsk(null)}
+            >
+              {t("common.cancel")}
             </button>
           </section>
         </div>

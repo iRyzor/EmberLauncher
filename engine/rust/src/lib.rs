@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod dev;
 pub mod download;
 pub mod engine;
 pub mod fs;

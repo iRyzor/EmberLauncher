@@ -21,6 +21,9 @@ pub struct Game {
     pub brand: Brand,
     pub news: Option<News>,
     pub install: Option<Install>,
+    /// Untested on Linux: installing and launching need an explicit acceptance.
+    #[serde(default)]
+    pub experimental: bool,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,8 +64,17 @@ pub enum ManifestFormat {
 /// How the game is started once the SDK channel is ready.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum LaunchStrategy {
-    #[serde(rename = "stove-loader-shield")]
-    StoveLoaderShield,
+    /// The STOVE loader started with `install.launch_args`.
+    #[serde(rename = "stove-loader")]
+    StoveLoader,
+}
+/// The anti-cheat the game ships; it decides how risky running under Wine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Anticheat {
+    #[serde(rename = "stove-shield")]
+    StoveShield,
+    #[serde(rename = "xigncode3")]
+    Xigncode3,
 }
 /// Extra runtime components a game needs inside its Wine prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -84,17 +96,39 @@ pub struct Install {
     pub upf: Upf,
     pub manifest_format: ManifestFormat,
     pub launch: LaunchStrategy,
+    /// Game-directory relative paths (forward slashes) handed to the loader.
+    #[serde(default)]
+    pub launch_args: Vec<String>,
+    pub anticheat: Anticheat,
     pub dependencies: Vec<Dependency>,
 }
 impl Install {
     pub fn sdk_supported(&self, hash: &str) -> bool {
         self.sdk_supported.iter().any(|h| h == hash)
     }
+    /// The loader arguments as Windows paths.
+    pub fn windows_launch_args(&self) -> Vec<String> {
+        self.launch_args
+            .iter()
+            .map(|a| a.replace('/', "\\"))
+            .collect()
+    }
+    /// `WebView2Loader.dll` ships next to the SDK, relative to the game directory.
+    pub fn webview2_loader(&self) -> std::path::PathBuf {
+        std::path::Path::new(&self.sdk).with_file_name("WebView2Loader.dll")
+    }
     pub fn needs(&self, dependency: Dependency) -> bool {
         self.dependencies.contains(&dependency)
     }
 }
 impl Game {
+    /// Experimental games run only when the caller explicitly accepted the risk.
+    pub fn require_accepted(&self, payload: &serde_json::Value) -> Result<()> {
+        crate::require(
+            !self.experimental || payload["accept_experimental"] == true,
+            "errors.games.experimentalNotAccepted",
+        )
+    }
     /// Install data, or a clear error for news-only games.
     pub fn install(&self) -> Result<&Install> {
         self.install
@@ -228,6 +262,16 @@ mod tests {
                     .iter()
                     .all(|h| !h.is_empty() && *h == h.to_lowercase()));
                 assert!(i.upf.locale.len() == 2);
+                for arg in &i.launch_args {
+                    assert!(relative(arg), "unsafe launch arg {arg}");
+                    assert!(
+                        i.boot_files.contains(&arg.to_lowercase()),
+                        "launch arg {arg} is not a boot file"
+                    );
+                }
+                if i.anticheat != Anticheat::StoveShield {
+                    assert!(g.experimental, "{} needs experimental", g.id);
+                }
             }
         }
     }

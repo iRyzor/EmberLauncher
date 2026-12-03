@@ -41,6 +41,10 @@ impl Installation {
     pub fn game_dir(&self) -> PathBuf {
         self.root.join("Games").join(&self.install.folder)
     }
+    /// `WebView2Loader.dll` next to the game's SDK.
+    pub fn webview2_loader(&self) -> PathBuf {
+        self.game_dir().join(self.install.webview2_loader())
+    }
     pub fn executable(&self) -> Result<PathBuf> {
         let loader = Path::new(&self.install.loader);
         let bin = self

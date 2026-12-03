@@ -1609,3 +1609,18 @@ summary:focus-visible {
   color: #d3d5da;
   font-size: 13px;
 }
+
+.experimental-badge {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid #7a6a3a;
+  border-radius: 6px;
+  background: #3a3220;
+  color: #e6c872;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+.experimental-backdrop {
+  z-index: 20;
+}

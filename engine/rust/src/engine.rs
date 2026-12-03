@@ -240,16 +240,19 @@ impl Engine {
             .copied()
             .find(|g| self.games.contains_key(g.id.as_str()))
     }
+    /// A protocol client built from the shared installation profile.
+    pub fn protocol_client(&self) -> Result<Client> {
+        let i = self.any_installation().ok_or_else(|| {
+            Error::with(
+                "errors.install.selectInSettings",
+                json!({"game": self.first_installable().map(|g| g.title.as_str()).unwrap_or("")}),
+            )
+        })?;
+        Client::new(i)
+    }
     fn ready_client(&mut self) -> Result<()> {
         if self.client.is_none() {
-            let i = self.any_installation().ok_or_else(|| {
-                Error::with(
-                    "errors.install.selectInSettings",
-                    json!({"game": self.first_installable().map(|g| g.title.as_str()).unwrap_or("")}),
-                )
-            })?;
-            let client = Client::new(i)?;
-            self.client = Some(client);
+            self.client = Some(self.protocol_client()?);
         }
         Ok(())
     }
@@ -640,10 +643,15 @@ impl Engine {
             }
             "new_installation" => {
                 let game = self.optional_game(payload)?;
+                // The experimental warning comes before any environment check.
+                if let Some(game) = game {
+                    game.require_accepted(payload)?;
+                }
                 let root = text(payload, "root");
                 let runner = text(payload, "runner");
                 self.check_root_change(&root, &runner, payload)?;
                 let i = self.fresh_installation(Path::new(&root), game)?;
+                i.game.require_accepted(payload)?;
                 match self.any_installation() {
                     Some(old) => auth::transfer(old, &i)?,
                     None => {
@@ -699,6 +707,7 @@ impl Engine {
     ) -> Result<()> {
         match action {
             "launch" => {
+                self.game_mut(id)?.game.require_accepted(payload)?;
                 require(self.session.is_some(), "auth.connectToPlay")?;
                 require(!self.launch_blocked(id), "errors.engine.waitForOperation")?;
                 require(
@@ -879,6 +888,10 @@ impl Engine {
         let mut bootstrap_game = None;
         let mut profile_source = None;
         if action == "bootstrap" {
+            let target = game
+                .or_else(|| self.first_installable())
+                .ok_or_else(|| Error::new("errors.install.notSupported"))?;
+            target.require_accepted(payload)?;
             require(!self.any_active()?, "errors.install.closeGameForNewPrefix")?;
             require(
                 !text(payload, "prefix").is_empty() && !text(payload, "runner").is_empty(),
@@ -888,10 +901,7 @@ impl Engine {
                 cfg!(windows) || runtime::resolve(&text(payload, "runner")).is_some(),
                 "errors.runtime.wineNotFound",
             )?;
-            bootstrap_game = Some(
-                game.or_else(|| self.first_installable())
-                    .ok_or_else(|| Error::new("errors.install.notSupported"))?,
-            );
+            bootstrap_game = Some(target);
             if self.session.is_some() {
                 // A connected account keeps its identity under the new root.
                 profile_source = self.any_installation().cloned();
@@ -912,6 +922,14 @@ impl Engine {
         }
         if action == "prepare" {
             let id = id.unwrap_or("");
+            // A fresh installation (nothing installed yet) needs the same acceptance.
+            if self.game_mut(id)?.local["distribution_version"]
+                .as_u64()
+                .unwrap_or(0)
+                == 0
+            {
+                self.game_mut(id)?.game.require_accepted(payload)?;
+            }
             self.game_mut(id)?.prepared = None;
             self.save_prepared(id)?;
         }

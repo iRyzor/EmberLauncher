@@ -376,10 +376,10 @@ fn worker(
         return Ok(());
     }
     let mut game = match i.install.launch {
-        LaunchStrategy::StoveLoaderShield => {
+        LaunchStrategy::StoveLoader => {
             let mut command = runtime::command(runner, &i.prefix, i.windows(&i.executable()?)?);
             command
-                .arg(r"bin\ssr-stove-shield.exe")
+                .args(i.install.windows_launch_args())
                 .current_dir(i.game_dir());
             command.spawn()?
         }
