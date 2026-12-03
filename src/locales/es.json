@@ -169,7 +169,6 @@
   "errors.news.loadFailedKeepPlaying": "No se pudieron cargar las noticias. Puedes seguir jugando.",
   "errors.news.notConfigured": "Este juego no tiene noticias configuradas.",
   "errors.news.queryFailed": "No se pudieron consultar las noticias.",
-  "errors.news.refreshFailedKeepPlaying": "No se pudo actualizar el contenido. Puedes seguir jugando.",
   "errors.news.selectArticle": "Selecciona una publicación del tablón.",
   "errors.news.stoveFailed": "STOVE no pudo devolver las noticias.",
   "errors.news.stoveQueryFailed": "No se pudo consultar STOVE.",

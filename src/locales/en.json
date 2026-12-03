@@ -169,7 +169,6 @@
   "errors.news.loadFailedKeepPlaying": "Could not load the news. You can keep playing.",
   "errors.news.notConfigured": "News is not configured for this game.",
   "errors.news.queryFailed": "Could not retrieve the news.",
-  "errors.news.refreshFailedKeepPlaying": "Could not refresh the content. You can keep playing.",
   "errors.news.selectArticle": "Select a post from the news feed.",
   "errors.news.stoveFailed": "STOVE could not return the news.",
   "errors.news.stoveQueryFailed": "Could not query STOVE.",

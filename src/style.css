@@ -1211,7 +1211,7 @@ summary:focus-visible {
   gap: 8px;
   border: 0;
   background: none;
-  color: #c7cbbf;
+  color: var(--accent);
   padding: 8px 0;
   margin-bottom: 20px;
   font-size: 13px;
