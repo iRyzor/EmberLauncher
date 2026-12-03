@@ -20,7 +20,7 @@ New source changes are not included in an existing release unless new artifacts 
 
 ## Known limits
 
-- Only Chaos Zero Nightmare is supported.
+- Only Chaos Zero Nightmare can be installed and launched; Epic Seven currently shows news only.
 - Restoring a remembered session has automated tests, but real account restoration in Ember and prolonged sessions need further validation.
 - A Linux Secret Service, macOS Keychain or Windows Credential Manager is needed for remembered credentials. A storage failure leaves the current session in memory and displays a notice.
 - STOVE protocol or game SDK changes may require an Ember update.

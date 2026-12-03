@@ -45,6 +45,30 @@
         "launch": "stove-loader-shield",
         "dependencies": ["webview2"]
       }
+    },
+    {
+      "id": "epic-seven",
+      "stove_id": "STOVE_EPIC7",
+      "title": "Epic Seven",
+      "brand": {
+        "publisher": "SMILEGATE · SUPER CREATIVE",
+        "hero": ["EPIC", "SEVEN"]
+      },
+      "news": {
+        "channel": 126,
+        "language": "en",
+        "page": "https://page.onstove.com/epicseven/global/view/",
+        "boards": [
+          { "id": 985, "category": "announcements", "grades": ["official"] },
+          { "id": 986, "category": "updates", "grades": ["official"] },
+          {
+            "id": 988,
+            "category": "events",
+            "grades": ["official", "manager"]
+          },
+          { "id": 987, "category": "teamNotes", "grades": ["official"] }
+        ]
+      }
     }
   ]
 }

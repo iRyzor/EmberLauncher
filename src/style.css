@@ -1235,6 +1235,12 @@ summary:focus-visible {
   aspect-ratio: 16/10;
   object-fit: cover;
 }
+.library-game-card .library-game-art {
+  width: 100%;
+  aspect-ratio: 16/10;
+  padding: 0;
+  background: var(--game-art);
+}
 .library-game-card > div {
   position: relative;
   padding: 22px;

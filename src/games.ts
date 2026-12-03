@@ -7,10 +7,11 @@ type CatalogGame = (typeof catalog.games)[number];
 export type Game = {
   id: string;
   title: string;
-  artwork: string;
+  // Absent when the catalog has no key art for the game.
+  artwork: string | null;
   publisher: string;
   hero: string[];
-  tagline: Record<string, string>;
+  tagline: Record<string, string> | null;
   // Absent for games without a news feed.
   newsLanguage: string | null;
   newsPage: string | null;
@@ -23,10 +24,10 @@ function toGame(game: CatalogGame): Game {
   return {
     id: game.id,
     title: game.title,
-    artwork: game.brand.artwork,
+    artwork: game.brand.artwork ?? null,
     publisher: game.brand.publisher,
     hero: game.brand.hero,
-    tagline: game.brand.tagline,
+    tagline: game.brand.tagline ?? null,
     newsLanguage: news?.language ?? null,
     newsPage: news?.page ?? null,
     categories: [...new Set(news?.boards.map((board) => board.category))],
