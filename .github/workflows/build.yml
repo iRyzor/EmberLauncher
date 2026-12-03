@@ -115,7 +115,7 @@ jobs:
           if-no-files-found: error
 
   linux-runtime:
-    name: AppImage runtime (${{ matrix.image }})
+    name: AppImage runtime
     needs: package
     # Runs whenever packaging ran, even if the Windows leg failed; a missing
     # Linux artifact still fails this job.
