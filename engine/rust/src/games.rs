@@ -20,6 +20,8 @@ pub struct Game {
     pub title: String,
     pub brand: Brand,
     pub news: Option<News>,
+    /// Where the user accepts the game's current Terms of Use (see `terms_url_valid`).
+    pub terms_url: Option<String>,
     pub install: Option<Install>,
     /// Untested on Linux: installing and launching need an explicit acceptance.
     #[serde(default)]
@@ -136,6 +138,24 @@ impl Game {
             .ok_or_else(|| Error::new("errors.install.notSupported"))
     }
 }
+/// A terms page is `https://policy.onstove.com?...&game_id=<stove id>` and nothing
+/// else: no credentials, port, fragment or odd characters.
+pub fn terms_url_valid(url: &str, stove_id: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://policy.onstove.com") else {
+        return false;
+    };
+    let Some(query) = rest.strip_prefix('?').or_else(|| rest.strip_prefix("/?")) else {
+        return false;
+    };
+    if !query
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'=' | b'&'))
+    {
+        return false;
+    }
+    let mut ids = query.split('&').filter_map(|p| p.strip_prefix("game_id="));
+    ids.next() == Some(stove_id) && ids.next().is_none()
+}
 pub fn parse(text: &str) -> std::result::Result<Catalog, serde_json::Error> {
     serde_json::from_str(text)
 }
@@ -245,6 +265,9 @@ mod tests {
                     assert!(es.get(&key).is_some(), "es lacks {key}");
                 }
             }
+            if let Some(url) = &g.terms_url {
+                assert!(terms_url_valid(url, &g.stove_id), "{} terms_url", g.id);
+            }
             if let Some(i) = &g.install {
                 assert!(folder(&i.folder));
                 assert!(relative(&i.loader) && relative(&i.sdk));
@@ -274,6 +297,38 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn terms_urls_are_restricted_to_the_policy_site_and_the_game() {
+        let ok = "https://policy.onstove.com?inflow_path=CP_PAGE&game_id=STOVE_X";
+        assert!(terms_url_valid(ok, "STOVE_X"));
+        assert!(terms_url_valid(
+            "https://policy.onstove.com/?game_id=STOVE_X",
+            "STOVE_X"
+        ));
+        assert!(!terms_url_valid(ok, "STOVE_Y"));
+        for url in [
+            "http://policy.onstove.com?game_id=STOVE_X",
+            "https://policy.onstove.com.evil.example?game_id=STOVE_X",
+            "https://evil.example?game_id=STOVE_X",
+            "https://user@policy.onstove.com?game_id=STOVE_X",
+            "https://policy.onstove.com@evil.example?game_id=STOVE_X",
+            "https://policy.onstove.com:8443?game_id=STOVE_X",
+            "https://policy.onstove.com?game_id=STOVE_X#frag",
+            "https://policy.onstove.com/other?game_id=STOVE_X",
+            "https://policy.onstove.com?game_id=STOVE_X&game_id=STOVE_Y",
+            "https://policy.onstove.com?game_id=STOVE_XY",
+            "https://policy.onstove.com?game_id=STOVE_X%20",
+            "https://policy.onstove.com?inflow_path=CP_PAGE",
+            "https://policy.onstove.com",
+        ] {
+            assert!(!terms_url_valid(url, "STOVE_X"), "{url}");
+        }
+        let mismatched = parse(&format!(
+            r#"{{"games":[{{"id":"x","stove_id":"STOVE_X","title":"X","brand":{{"publisher":"P","hero":["X"]}},"terms_url":"{ok}"}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(mismatched.games[0].terms_url.as_deref(), Some(ok));
     }
     #[test]
     fn news_only_games_reject_install_paths() {

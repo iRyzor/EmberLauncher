@@ -148,6 +148,14 @@ pub fn stove_error(result: &Value) -> Error {
         other => Error::with("errors.stove.unexpected", json!({"kind":other})),
     }
 }
+/// Errors from game-specific requests: the terms error also says which game, so the
+/// UI can offer that game's terms page. The generic mapping stays game-agnostic.
+fn for_game(mut error: Error, game: &Game) -> Error {
+    if error.key == "errors.stove.termsRequired" {
+        error.params.insert("game_id".into(), json!(game.id));
+    }
+    error
+}
 pub fn checked(kind: u32, value: &Value) -> Result<Value> {
     let mut result = ember_protocol::auth::operation(kind, value);
     if result["error"].is_string() {
@@ -525,6 +533,9 @@ impl Client {
         }
     }
     pub fn game(&self, s: &Session, game: &Game) -> Result<Value> {
+        self.game_check(s, game).map_err(|e| for_game(e, game))
+    }
+    fn game_check(&self, s: &Session, game: &Game) -> Result<Value> {
         let mut value=self.request("POST",&format!("https://s-api.onstove.com/gc/v1.4/check/{}",game.stove_id),json!({"device_info":{"device_key":""},"gds_info":self.region.gds()?,"skip_provider_check":false,"skip_session_check":false}),true,json!({"Authorization":format!("bearer {}",s.token()),"Captcha-Token":"","market-name":"PC_MARKET"}))?;
         let result = checked(3, &value);
         wipe(&mut value);
@@ -533,6 +544,10 @@ impl Client {
         Ok(result)
     }
     pub fn published(&self, s: &Session, game: &Game, installed: u64) -> Result<Value> {
+        self.live_version(s, game, installed)
+            .map_err(|e| for_game(e, game))
+    }
+    fn live_version(&self, s: &Session, game: &Game, installed: u64) -> Result<Value> {
         let member = Zeroizing::new(s.member());
         require(
             !member.is_empty() && member.len() <= 32 && member.bytes().all(|c| c.is_ascii_digit()),

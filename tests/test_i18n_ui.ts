@@ -91,6 +91,8 @@ test("live language switching preserves game controls, errors and news filter id
         return snapshot;
       }
       export async function newsRequest() {actions.push('news');return {loading:false,cached:false,news:{items:[{id:1,title:'Original English announcement',summary:'Original English content',category:'announcements',published_at:1700000000000,image:null,url:'https://page.onstove.com/chaoszeronightmare/en/view/1'},{id:2,title:'Original English update',summary:'Content',category:'updates',published_at:1700000001000,image:null,url:'https://page.onstove.com/chaoszeronightmare/en/view/2'}],fetched_at:1700000002000}};}
+      export const opened=[];
+      export async function openTerms(gameId) {opened.push(gameId);}
       export async function openCreatorProfile() {throw Error('External navigation is disabled in tests');}
       export async function openNewsOriginal() {throw Error('External navigation is disabled in tests');}
     `,
@@ -291,6 +293,72 @@ test("live language switching preserves game controls, errors and news filter id
           p.payload?.game_id === "chaos-zero-nightmare",
       ),
     );
+    // The accept-terms error offers the game's terms page and a retry.
+    const { opened } = await import(pathToFileURL(join(folder, "api.js")).href);
+    const withError = (error: object) =>
+      setSnapshot({
+        phase: "ready",
+        detail: { key: "state.accountConnected" },
+        connected: true,
+        root: "/library/Smilegate",
+        runner: "wine",
+        games: {
+          "chaos-zero-nightmare": {
+            version: 55,
+            prepared: false,
+            game_installed: true,
+            game_running: false,
+            runner: "wine",
+            env: "",
+          },
+        },
+        error,
+      });
+    const termsButtons = () => [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        ".toast .terms-actions button",
+      ),
+    ];
+    withError({
+      key: "errors.stove.termsRequired",
+      params: { game_id: "chaos-zero-nightmare" },
+    });
+    await act(async () =>
+      root.render(React.createElement(App, { key: "terms" })),
+    );
+    assert.deepEqual(
+      termsButtons().map((b) => b.textContent),
+      ["Accept terms on STOVE", "I accepted them, retry"],
+    );
+    await act(async () => setLocale("es"));
+    assert.deepEqual(
+      termsButtons().map((b) => b.textContent),
+      ["Aceptar condiciones en STOVE", "Ya las acepté, reintentar"],
+    );
+    await act(async () => setLocale("en"));
+    await act(async () => termsButtons()[0].click());
+    assert.deepEqual(opened, ["chaos-zero-nightmare"]);
+    const launches = () =>
+      payloads.filter((p: { action: string }) => p.action === "launch").length;
+    const before = launches();
+    await act(async () => termsButtons()[1].click());
+    assert.equal(launches(), before + 1);
+    // Neither an unknown game nor another error gets the buttons.
+    for (const error of [
+      { key: "errors.stove.termsRequired", params: { game_id: "nope" } },
+      { key: "errors.stove.termsRequired" },
+      {
+        key: "errors.stove.noGamePermission",
+        params: { game_id: "chaos-zero-nightmare" },
+      },
+    ]) {
+      withError(error);
+      await act(async () =>
+        root.render(React.createElement(App, { key: JSON.stringify(error) })),
+      );
+      assert.ok(document.querySelector(".toast"));
+      assert.equal(termsButtons().length, 0);
+    }
   } finally {
     await act(async () => root.unmount());
     dom.window.close();

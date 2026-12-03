@@ -106,7 +106,13 @@ def fetch_channel(community, channel):
 def parse_channel(value, community, channel):
     try:
         info = value["community_info"]
+        terms = info["game_info"].get("terms_url")
+        try:
+            terms = validate_terms_url(terms, info["game_info"]["game_id"])
+        except ToolError:
+            terms = None
         return {
+            "terms_url": terms,
             "stove_id": info["game_info"]["game_id"],
             "channel_seq": int(value["channel_seq"]),
             "language": value.get("default_lang") or "en",
@@ -115,6 +121,27 @@ def parse_channel(value, community, channel):
         }
     except (KeyError, TypeError, ValueError):
         raise ToolError("channel response lacks community_info.game_info.game_id / channel_seq") from None
+
+
+def validate_terms_url(url, stove_id):
+    """Return url when it is the game's terms page on policy.onstove.com, else raise ToolError."""
+    if not isinstance(url, str) or len(url) > 512 or any(c <= " " or c == "\x7f" or c == "\\" for c in url):
+        raise ToolError("terms URL has forbidden characters")
+    u = urllib.parse.urlsplit(url)
+    try:
+        port = u.port
+    except ValueError:
+        raise ToolError("terms URL has an invalid port") from None
+    if u.scheme != "https" or u.netloc != "policy.onstove.com":
+        raise ToolError("terms URL must be https://policy.onstove.com")
+    if u.username or u.password or port is not None or u.fragment or u.path not in ("", "/"):
+        raise ToolError("terms URL must not carry credentials, port, path or fragment")
+    if not re.fullmatch(r"[A-Za-z0-9_.=&-]+", u.query):
+        raise ToolError("terms URL has an unexpected query")
+    ids = [v for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True) if k == "game_id"]
+    if ids != [stove_id]:
+        raise ToolError(f"terms URL game_id must be {stove_id}")
+    return url
 
 
 def fetch_board_list(channel_seq):
@@ -478,13 +505,15 @@ def slug(title):
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
 
 
-def build_entry(existing, game_id, stove_id, title, news, install, experimental):
+def build_entry(existing, game_id, stove_id, title, news, install, experimental, terms_url=None):
     entry = {"id": game_id, "stove_id": stove_id, "title": title}
     old = existing or {}
     entry["brand"] = old.get("brand") or {"publisher": "STOVE", "hero": hero_lines(title)}
     if experimental or old.get("experimental"):
         entry["experimental"] = True
     entry["news"] = news
+    if terms_url:
+        entry["terms_url"] = terms_url
     if install is not None:
         entry["install"] = install
     elif "install" in old:
@@ -596,6 +625,8 @@ def checklist(entry, news, runtimes, notes, existing, missing_locale):
         items.append("brand has no tagline (needs both en and es)")
     if brand.get("publisher") == "STOVE" and not existing:
         items.append("brand.publisher/hero are placeholders; set the real publisher and title lines")
+    if not entry.get("terms_url"):
+        items.append("no terms_url (community_info.game_info.terms_url was missing or invalid); players cannot be sent to accept the terms")
     install = entry.get("install")
     if install:
         if entry.get("experimental"):
@@ -670,7 +701,7 @@ def run(args, log=print):
         if old_install.get("anticheat") and old_install["anticheat"] != install["anticheat"]:
             notes.append(f"anticheat differs from the existing entry ({old_install['anticheat']})")
     entry = build_entry(existing, game_id, stove_id, title, news, install,
-                        bool(install and install["anticheat"] != "stove-shield"))
+                        bool(install and install["anticheat"] != "stove-shield"), info["terms_url"])
     en, es = locale_keys()
     missing = {"en": {f"news.category.{b['category']}" for b in selected} - en,
                "es": {f"news.category.{b['category']}" for b in selected} - es}

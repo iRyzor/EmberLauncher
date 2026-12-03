@@ -24,6 +24,7 @@
           { "id": 139239, "category": "teamNotes", "grades": ["official"] }
         ]
       },
+      "terms_url": "https://policy.onstove.com?inflow_path=CP_PAGE&game_id=STOVE_CHAOSZERO",
       "install": {
         "folder": "ChaosZeroNightmare",
         "loader": "bin/ucldr_chaoszeronightmare_gl_loader_x64.exe",
@@ -72,6 +73,7 @@
           { "id": 987, "category": "teamNotes", "grades": ["official"] }
         ]
       },
+      "terms_url": "https://policy.onstove.com?inflow_path=CP_PAGE&game_id=STOVE_EPIC7",
       "install": {
         "folder": "EpicSeven",
         "loader": "ucldr_Epic7_GL_loader_x64.exe",

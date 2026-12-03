@@ -15,6 +15,8 @@ export type Game = {
   // Absent for games without a news feed.
   newsLanguage: string | null;
   newsPage: string | null;
+  // Where the user accepts the game's Terms of Use; null when the catalog has none.
+  termsUrl: string | null;
   // News category ids in catalog order, without duplicates.
   categories: string[];
   // Untested on Linux: install and launch ask for confirmation first.
@@ -29,6 +31,20 @@ const anticheatNames: Record<string, string> = {
   xigncode3: "XIGNCODE3",
 };
 
+// A terms page is `https://policy.onstove.com?...&game_id=<stove id>`, the same
+// rule the engine and the desktop shell enforce.
+export function isTermsUrl(url: string, stoveId: string): boolean {
+  const query = /^https:\/\/policy\.onstove\.com\/?\?([A-Za-z0-9_.=&-]*)$/.exec(
+    url,
+  )?.[1];
+  if (query === undefined) return false;
+  const ids = query
+    .split("&")
+    .filter((part) => part.startsWith("game_id="))
+    .map((part) => part.slice("game_id=".length));
+  return ids.length === 1 && ids[0] === stoveId;
+}
+
 function toGame(game: CatalogGame): Game {
   const news = "news" in game ? (game.news as CatalogGame["news"]) : undefined;
   const install =
@@ -42,6 +58,12 @@ function toGame(game: CatalogGame): Game {
     tagline: game.brand.tagline ?? null,
     newsLanguage: news?.language ?? null,
     newsPage: news?.page ?? null,
+    termsUrl:
+      "terms_url" in game &&
+      typeof game.terms_url === "string" &&
+      isTermsUrl(game.terms_url, game.stove_id)
+        ? game.terms_url
+        : null,
     categories: [...new Set(news?.boards.map((board) => board.category))],
     experimental: "experimental" in game && game.experimental === true,
     anticheat: install

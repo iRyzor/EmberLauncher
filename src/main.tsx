@@ -32,6 +32,7 @@ import {
 import {
   request,
   openCreatorProfile,
+  openTerms,
   messageOf,
   type Message,
   type Snapshot,
@@ -41,6 +42,40 @@ import { getVersion } from "@tauri-apps/api/app";
 import "./style.css";
 import { games, type Game } from "./games";
 import { NewsPanel } from "./NewsPanel";
+
+// The accept-terms error offers the game's terms page and a retry, but only for
+// a catalog game that has a terms page.
+function TermsActions({
+  error,
+  onRetry,
+  onFail,
+}: {
+  error: Message | null | undefined;
+  onRetry: () => void;
+  onFail: (error: Message) => void;
+}) {
+  const gameId = error?.params?.game_id;
+  if (error?.key !== "errors.stove.termsRequired" || typeof gameId !== "string")
+    return null;
+  if (!games.find((game) => game.id === gameId)?.termsUrl) return null;
+  return (
+    <div className="terms-actions">
+      <button
+        className="outline"
+        onClick={() =>
+          void openTerms(gameId).catch((e) =>
+            onFail(messageOf(e, "errors.browser.openFailed")),
+          )
+        }
+      >
+        {t("terms.accept")}
+      </button>
+      <button className="outline" onClick={onRetry}>
+        {t("terms.retry")}
+      </button>
+    </div>
+  );
+}
 
 // The game's key art feeds the `--game-art` custom property used by style.css;
 // games without artwork fall back to a neutral dark gradient.
@@ -189,9 +224,16 @@ function App() {
       polling.current = false;
     }
   };
+  // The last action sent, so a failure that needs the user to act elsewhere
+  // (accepting terms) can be retried once they are done.
+  const lastCall = useRef<{
+    action: string;
+    payload?: Record<string, unknown>;
+  } | null>(null);
   const call = async (action: string, payload?: Record<string, unknown>) => {
     if (inflight.current) return;
     inflight.current = true;
+    lastCall.current = { action, payload };
     revision.current += 1;
     setBusy(true);
     setError(null);
@@ -1165,6 +1207,13 @@ function App() {
                                   })
                                 : t("updates.filesVerifiedBeforeModify"))}
                 </p>
+                <TermsActions
+                  error={panelJob?.error}
+                  onFail={setError}
+                  onRetry={() =>
+                    void callGame(panelJob?.kind ?? "check_updates")
+                  }
+                />
               </div>
             </div>
             <div className="info-box">
@@ -1786,6 +1835,16 @@ function App() {
         >
           {error ? <AlertCircle size={18} /> : <Check size={18} />}
           <span>{localize(error || toast)}</span>
+          <TermsActions
+            error={error}
+            onFail={setError}
+            onRetry={() => {
+              const last = lastCall.current;
+              setError(null);
+              if (last) void call(last.action, last.payload);
+              else void callGame("launch");
+            }}
+          />
           <button
             onClick={() => {
               setError(null);

@@ -121,6 +121,46 @@ class Boards(unittest.TestCase):
         self.assertEqual(boards, [{"id": 1, "name": "A"}])
 
 
+class TermsUrl(unittest.TestCase):
+    OK = f"https://policy.onstove.com?inflow_path=CP_PAGE&game_id={SID}"
+
+    def channel(self, terms):
+        game_info = {"game_id": SID}
+        if terms is not None:
+            game_info["terms_url"] = terms
+        return ag.parse_channel({"channel_seq": 1, "community_info": {"community_name": "F", "game_info": game_info}},
+                                "fake", "global")
+
+    def test_valid_url_is_extracted(self):
+        self.assertEqual(ag.validate_terms_url(self.OK, SID), self.OK)
+        self.assertEqual(self.channel(self.OK)["terms_url"], self.OK)
+
+    def test_missing_or_invalid_url_is_omitted(self):
+        for bad in [None, "", self.OK.replace("https", "http"),
+                    self.OK.replace("policy.onstove.com", "evil.example"),
+                    self.OK.replace("policy.onstove.com", "policy.onstove.com.evil.example"),
+                    self.OK.replace("//", "//user@"),
+                    self.OK.replace("policy.onstove.com", "policy.onstove.com:8443"),
+                    self.OK + "#x",
+                    self.OK.replace("?", "/x?"),
+                    self.OK.replace(SID, "STOVE_OTHER"),
+                    self.OK + "&game_id=STOVE_OTHER",
+                    "https://policy.onstove.com?inflow_path=CP_PAGE"]:
+            self.assertIsNone(self.channel(bad)["terms_url"], bad)
+            if bad:
+                with self.assertRaises(ag.ToolError):
+                    ag.validate_terms_url(bad, SID)
+
+    def test_entry_and_checklist(self):
+        entry = ag.build_entry(None, "fake", SID, "Fake", {"channel": 1}, None, False, self.OK)
+        self.assertEqual(list(entry), ["id", "stove_id", "title", "brand", "news", "terms_url"])
+        news = {"boards": []}
+        missing = {"en": set(), "es": set()}
+        self.assertFalse(any("terms_url" in i for i in ag.checklist(entry, news, None, [], None, missing)))
+        entry.pop("terms_url")
+        self.assertTrue(any("terms_url" in i for i in ag.checklist(entry, news, None, [], None, missing)))
+
+
 class ManifestChecks(unittest.TestCase):
     def test_url_validation(self):
         ok = f"https://fake-dl.game.onstove.com/game/dpms_{SID}/{SID}_7.json"
