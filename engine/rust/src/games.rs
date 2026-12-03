@@ -27,7 +27,8 @@ pub struct Game {
 pub struct Brand {
     pub publisher: String,
     pub hero: Vec<String>,
-    pub artwork: String,
+    pub artwork: Option<String>,
+    #[serde(default)]
     pub tagline: BTreeMap<String, String>,
 }
 #[derive(Debug, Deserialize)]
@@ -179,13 +180,18 @@ mod tests {
             );
             assert!(!g.title.is_empty());
             assert!(!g.brand.publisher.is_empty() && !g.brand.hero.is_empty());
-            assert!(g.brand.artwork.starts_with('/') && relative(&g.brand.artwork[1..]));
-            for language in ["en", "es"] {
-                assert!(
-                    g.brand.tagline.get(language).is_some_and(|t| !t.is_empty()),
-                    "{} tagline {language}",
-                    g.id
-                );
+            if let Some(artwork) = &g.brand.artwork {
+                assert!(artwork.starts_with('/') && relative(&artwork[1..]));
+            }
+            // The tagline is optional, but when present it covers both languages.
+            if !g.brand.tagline.is_empty() {
+                for language in ["en", "es"] {
+                    assert!(
+                        g.brand.tagline.get(language).is_some_and(|t| !t.is_empty()),
+                        "{} tagline {language}",
+                        g.id
+                    );
+                }
             }
             if let Some(news) = &g.news {
                 assert!(

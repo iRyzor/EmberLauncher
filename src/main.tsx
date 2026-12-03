@@ -41,9 +41,14 @@ import "./style.css";
 import { games, type Game } from "./games";
 import { NewsPanel } from "./NewsPanel";
 
-// The game's key art feeds the `--game-art` custom property used by style.css.
+// The game's key art feeds the `--game-art` custom property used by style.css;
+// games without artwork fall back to a neutral dark gradient.
 const artStyle = (game: Game) =>
-  ({ "--game-art": `url("${game.artwork}")` }) as React.CSSProperties;
+  ({
+    "--game-art": game.artwork
+      ? `url("${game.artwork}")`
+      : "linear-gradient(135deg, #2a2d36, #16171b)",
+  }) as React.CSSProperties;
 const initial: Snapshot = {
   phase: "loading",
   detail: { key: "state.connectingToLauncher" },
@@ -610,9 +615,12 @@ function App() {
                         </React.Fragment>
                       ))}
                     </h2>
-                    <p>
-                      {selectedGame.tagline[locale] ?? selectedGame.tagline.en}
-                    </p>
+                    {selectedGame.tagline && (
+                      <p>
+                        {selectedGame.tagline[locale] ??
+                          selectedGame.tagline.en}
+                      </p>
+                    )}
                     {focus !== selectedGame ? (
                       <p className="setup-note" role="note">
                         {t("library.installNotSupported")}
@@ -823,7 +831,14 @@ function App() {
                       setPickedId(game.id);
                     }}
                   >
-                    <img src={game.artwork} alt="" />
+                    {game.artwork ? (
+                      <img src={game.artwork} alt="" />
+                    ) : (
+                      <div
+                        className="library-game-art"
+                        style={artStyle(game)}
+                      />
+                    )}
                     <div>
                       <span>{gameNote(game)}</span>
                       <h2>{game.title}</h2>

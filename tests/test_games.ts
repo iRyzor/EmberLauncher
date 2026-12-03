@@ -50,10 +50,10 @@ test("games.ts mirrors the catalog in order", () => {
     const game = games[index];
     assert.equal(game.id, entry.id);
     assert.equal(game.title, entry.title);
-    assert.equal(game.artwork, entry.brand.artwork);
     assert.equal(game.publisher, entry.brand.publisher);
     assert.deepEqual(game.hero, entry.brand.hero);
-    assert.deepEqual(game.tagline, entry.brand.tagline);
+    assert.equal(game.artwork, entry.brand.artwork ?? null);
+    assert.deepEqual(game.tagline, entry.brand.tagline ?? null);
     assert.equal(game.newsPage, entry.news?.page ?? null);
     assert.equal(game.newsLanguage, entry.news?.language ?? null);
     assert.deepEqual(game.categories, [
@@ -88,5 +88,6 @@ test("every catalog news page passes the link check and nothing else does", () =
 test("branding strings are reachable for both locales", () => {
   for (const game of games)
     for (const locale of ["en", "es"])
-      assert.ok(game.tagline[locale]?.trim(), `${game.id} ${locale}`);
+      if (game.tagline)
+        assert.ok(game.tagline[locale]?.trim(), `${game.id} ${locale}`);
 });

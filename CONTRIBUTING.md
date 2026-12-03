@@ -1,6 +1,6 @@
 # Contributing
 
-Bug reports, platform testing and focused improvements are welcome. Ember currently supports only Chaos Zero Nightmare (the catalog and engine are being prepared for more games, see "Adding a game").
+Bug reports, platform testing and focused improvements are welcome. Ember currently installs and launches only Chaos Zero Nightmare; Epic Seven shows news only (the catalog and engine are being prepared for more games, see "Adding a game").
 
 ## Report a problem
 
@@ -38,7 +38,7 @@ Every per-game value lives in one compiled-in file, `games/catalog.json`. The en
 Fields (snake_case, unknown fields are rejected):
 
 - `id` (lowercase slug, unique), `stove_id` (the STOVE service code, unique, `[A-Z0-9_]`), `title`.
-- `brand`: `publisher`, `hero` (title lines), `artwork` (file under `public/`, starting with `/`), `tagline` with both `en` and `es`.
+- `brand`: `publisher`, `hero` (title lines), optional `artwork` (file under `public/`, starting with `/`) and optional `tagline` with both `en` and `es`. Without them the UI shows a neutral gradient and no tagline.
 - `news` (optional): STOVE `channel`, `language`, `page` (must be `https://page.onstove.com/.../` ending in `/`) and `boards`, each with `id`, a `category` (needs `news.category.<category>` in both locale catalogs) and the accepted channel `grades`. A game without `news` shows no news feed.
 - `install` (optional): `folder`, `loader`, `sdk`, `boot_files` (lowercase), `cdn` host, `sdk_fresh_install`, `sdk_supported`, `process_hints` (lowercase command-line markers), the `upf` metadata, and the closed enums `manifest_format`, `launch` and `dependencies`. A game without `install` is news-only; install paths report `errors.install.notSupported`.
 
