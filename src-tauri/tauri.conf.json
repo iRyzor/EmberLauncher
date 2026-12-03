@@ -33,7 +33,7 @@
       "engine/": "engine/",
       "../engine/native/webview-probe.exe": "native/webview-probe.exe"
     },
-    "shortDescription": "Launcher independiente para Chaos Zero Nightmare",
+    "shortDescription": "Independent launcher for STOVE games",
     "category": "Game",
     "icon": ["icons/icon.png"]
   }

@@ -2,6 +2,7 @@ pub mod auth;
 pub mod download;
 pub mod engine;
 pub mod fs;
+pub mod games;
 pub mod install;
 pub mod launch;
 pub mod manifest;
@@ -110,15 +111,6 @@ pub fn now() -> f64 {
 }
 pub fn text(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or("").into()
-}
-pub const GAME: &str = "STOVE_CHAOSZERO";
-pub const SDK: &str = "9cdd65384a99f8905477b853370c81f268d94d5ba765d5781590e6ffbed0d86a";
-pub const SUPPORTED_SDKS: &[&str] = &[
-    SDK,
-    "ab7a50b44ca863dea1b4f0e9186175a53dddc5f48fac2b701031a8be0bd1a121",
-];
-pub fn sdk_supported(hash: &str) -> bool {
-    SUPPORTED_SDKS.contains(&hash)
 }
 
 #[cfg(test)]

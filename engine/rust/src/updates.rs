@@ -1,21 +1,22 @@
 use crate::{
-    fs, install::Installation, manifest, processes, require, sdk_supported, transaction, Error,
-    Result, GAME,
+    fs, games::Game, install::Installation, manifest, processes, require, transaction, Error,
+    Result,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::path::Path;
 pub fn installed(i: Option<&Installation>) -> Result<Value> {
-    let mut value = json!({"game_id":GAME,"distribution_version":null,"tracked_files":null,"tracked_bytes":null,"remote_checked":false,"update_available":null});
+    let game = i.map_or(crate::games::primary(), |i| i.game);
+    let mut value = json!({"game_id":game.stove_id,"distribution_version":null,"tracked_files":null,"tracked_bytes":null,"remote_checked":false,"update_available":null});
     let Some(i) = i else {
         return Ok(value);
     };
-    let folder = i.game().join("combinedata_manifest");
-    let upf = folder.join(format!("GameManifest_{GAME}.upf"));
+    let folder = i.game_dir().join("combinedata_manifest");
+    let upf = folder.join(format!("GameManifest_{}.upf", i.game.stove_id));
     if upf.is_file() {
         let v: Value = serde_json::from_slice(&fs::read(&upf, 1048576)?)?;
         require(
-            v["game_id"] == GAME && v["local_version"].as_u64().is_some(),
+            v["game_id"] == i.game.stove_id.as_str() && v["local_version"].as_u64().is_some(),
             "errors.updates.unexpectedInstalledVersion",
         )?;
         value["distribution_version"] = v["local_version"].clone();
@@ -35,7 +36,7 @@ pub fn installed(i: Option<&Installation>) -> Result<Value> {
     }
     Ok(value)
 }
-pub fn published(raw: &Value, installed: u64) -> Result<Value> {
+pub fn published(game: &Game, raw: &Value, installed: u64) -> Result<Value> {
     let latest = raw["live_version"]
         .as_u64()
         .ok_or_else(|| Error::new("errors.stove.invalidPublishedVersion"))?;
@@ -44,12 +45,12 @@ pub fn published(raw: &Value, installed: u64) -> Result<Value> {
         .filter(|s| !s.is_empty())
         .or(raw["live_project_url"].as_str())
         .ok_or_else(|| Error::new("errors.stove.invalidManifest"))?;
-    let url = manifest::url(location, latest)?;
+    let url = manifest::url(game, location, latest)?;
     Ok(
-        json!({"game_id":GAME,"distribution_version":installed,"published_version":latest,"remote_checked":true,"update_available":latest>installed,"remote_older":latest<installed,"project_url":url}),
+        json!({"game_id":game.stove_id,"distribution_version":installed,"published_version":latest,"remote_checked":true,"update_available":latest>installed,"remote_older":latest<installed,"project_url":url}),
     )
 }
-pub fn summary(folder: &Path) -> Result<Value> {
+pub fn summary(game: &Game, folder: &Path) -> Result<Value> {
     let raw = fs::read(&folder.join("manifest.json"), manifest::LIMIT)?;
     let receipt = fs::json(&folder.join("prepared.json"))?;
     require(
@@ -59,7 +60,7 @@ pub fn summary(folder: &Path) -> Result<Value> {
     let version = receipt["published_version"]
         .as_u64()
         .ok_or_else(|| Error::new("errors.updates.invalidPreparedVersion"))?;
-    manifest::parse(&raw, version)?;
+    manifest::parse(game, &raw, version)?;
     let entries = receipt["entries"]
         .as_array()
         .ok_or_else(|| Error::new("errors.updates.invalidPreparation"))?;
@@ -69,11 +70,13 @@ pub fn summary(folder: &Path) -> Result<Value> {
     )
 }
 pub fn recovery(i: Option<&Installation>) -> bool {
-    i.is_some_and(|i| std::fs::symlink_metadata(i.game().join(".stove-update-transaction")).is_ok())
+    i.is_some_and(|i| {
+        std::fs::symlink_metadata(i.game_dir().join(".stove-update-transaction")).is_ok()
+    })
 }
 pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
     processes::idle(i)?;
-    let summary = summary(folder)?;
+    let summary = summary(i.game, folder)?;
     let receipt = fs::json(&folder.join("prepared.json"))?;
     let raw = fs::read(&folder.join("manifest.json"), manifest::LIMIT)?;
     let version = summary["published_version"].as_u64().unwrap();
@@ -81,7 +84,8 @@ pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
         .as_array()
         .ok_or_else(|| Error::new("errors.updates.invalidPreparation"))?
     {
-        if manifest::folded(item["path"].as_str().unwrap_or("")) == "bin/basesdk.dll" {
+        if manifest::folded(item["path"].as_str().unwrap_or("")) == manifest::folded(&i.install.sdk)
+        {
             let dir = fs::directory(folder, false)?;
             let mut sdk = fs::open(
                 &dir,
@@ -92,7 +96,7 @@ pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
                 false,
             )?;
             require(
-                sdk_supported(&fs::hash(&mut sdk, false)?),
+                i.install.sdk_supported(&fs::hash(&mut sdk, false)?),
                 "errors.updates.sdkChangeNeedsValidation",
             )?;
         }
@@ -104,7 +108,7 @@ pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
         installed(Some(i))?["distribution_version"] == receipt["distribution_version"],
         "errors.updates.installedVersionChanged",
     )?;
-    let mut tx = transaction::Transaction::new(&i.game(), folder)?;
+    let mut tx = transaction::Transaction::new(i.game, &i.game_dir(), folder)?;
     tx.apply(&raw, version, &receipt, Some(i), |_| Ok(()))?;
     let archive = tx.finalize()?;
     Ok(
@@ -113,7 +117,7 @@ pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
 }
 pub fn recover(i: &Installation) -> Result<Value> {
     processes::idle(i)?;
-    let mut tx = transaction::Transaction::new(&i.game(), &i.game())?;
+    let mut tx = transaction::Transaction::new(i.game, &i.game_dir(), &i.game_dir())?;
     let state = tx.load()?;
     if state["phase"] == "applying" {
         tx.rollback()?;
@@ -153,11 +157,12 @@ pub fn metadata(
     require(!output.exists(), "errors.updates.tempInventoryExists")?;
     if let Some(expected) = expected {
         let db = folder.join("cacheii.db");
-        let upf = folder.join(format!("GameManifest_{GAME}.upf"));
+        let upf = folder.join(format!("GameManifest_{}.upf", i.game.stove_id));
         fs::physical(&db)?;
         value = fs::json(&upf)?;
         require(
-            value["game_id"] == GAME && value["local_version"].as_u64() == Some(expected),
+            value["game_id"] == i.game.stove_id.as_str()
+                && value["local_version"].as_u64() == Some(expected),
             "errors.updates.installedVersionChanged",
         )?;
         let connection = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -171,7 +176,7 @@ pub fn metadata(
         require(mode == "delete", "errors.updates.normalizeInventoryFailed")?;
         connection.backup(rusqlite::DatabaseName::Main, &output, None)?;
     } else {
-        value = json!({"local_version":version,"files":[],"locale":"kr","env":"","game_id":GAME,"install_path":i.windows(&i.game())?,"game_title":"Chaos Zero Nightmare","type_code":1,"grades":[],"project_url":manifest::default_url(version)});
+        value = json!({"local_version":version,"files":[],"locale":i.install.upf.locale,"env":"","game_id":i.game.stove_id,"install_path":i.windows(&i.game_dir())?,"game_title":i.game.title,"type_code":i.install.upf.type_code,"grades":[],"project_url":manifest::default_url(i.game, version)?});
         let connection = Connection::open(&output)?;
         connection.execute_batch(
             "CREATE TABLE installed_info(file_name TEXT,file_size BIGINT,file_hash VARCHAR(32))",
@@ -180,7 +185,7 @@ pub fn metadata(
     let mut target = Connection::open(&output)?;
     let transaction = target.transaction()?;
     transaction.execute("DELETE FROM installed_info", [])?;
-    for item in manifest::parse(raw, version)?
+    for item in manifest::parse(i.game, raw, version)?
         .iter()
         .filter(|x| x["kind"] == "F")
     {
@@ -198,7 +203,7 @@ pub fn metadata(
     require(integrity == "ok", "errors.updates.invalidInventory")?;
     drop(target);
     value["local_version"] = json!(version);
-    value["project_url"] = json!(manifest::default_url(version));
+    value["project_url"] = json!(manifest::default_url(i.game, version)?);
     let upf = work.join("version.upf");
     fs::atomic_json(&upf, &value)?;
     for p in [&output, &upf] {
@@ -207,6 +212,9 @@ pub fn metadata(
     }
     Ok(vec![
         ("combinedata_manifest/cacheii.db".into(), output),
-        (format!("combinedata_manifest/GameManifest_{GAME}.upf"), upf),
+        (
+            format!("combinedata_manifest/GameManifest_{}.upf", i.game.stove_id),
+            upf,
+        ),
     ])
 }

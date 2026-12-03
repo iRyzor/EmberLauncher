@@ -1,0 +1,240 @@
+//! Compiled-in game catalog (`games/catalog.json`). It is the only source of per-game
+//! data: every allowlist (CDN host, manifest path, SDK hashes, news boards) derives
+//! from it. It is embedded at build time and never read from disk at runtime.
+use crate::{Error, Result};
+use serde::Deserialize;
+use std::{collections::BTreeMap, sync::OnceLock};
+
+const CATALOG: &str = include_str!("../../../games/catalog.json");
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Catalog {
+    pub games: Vec<Game>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Game {
+    pub id: String,
+    pub stove_id: String,
+    pub title: String,
+    pub brand: Brand,
+    pub news: Option<News>,
+    pub install: Option<Install>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Brand {
+    pub publisher: String,
+    pub hero: Vec<String>,
+    pub artwork: String,
+    pub tagline: BTreeMap<String, String>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct News {
+    pub channel: u64,
+    pub language: String,
+    pub page: String,
+    pub boards: Vec<Board>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Board {
+    pub id: u64,
+    pub category: String,
+    pub grades: Vec<String>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upf {
+    pub locale: String,
+    pub type_code: u64,
+}
+/// How the distribution manifest is parsed and planned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum ManifestFormat {
+    #[serde(rename = "dpms-v1")]
+    DpmsV1,
+}
+/// How the game is started once the SDK channel is ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum LaunchStrategy {
+    #[serde(rename = "stove-loader-shield")]
+    StoveLoaderShield,
+}
+/// Extra runtime components a game needs inside its Wine prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum Dependency {
+    #[serde(rename = "webview2")]
+    Webview2,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Install {
+    pub folder: String,
+    pub loader: String,
+    pub sdk: String,
+    pub boot_files: Vec<String>,
+    pub cdn: String,
+    pub sdk_fresh_install: String,
+    pub sdk_supported: Vec<String>,
+    pub process_hints: Vec<String>,
+    pub upf: Upf,
+    pub manifest_format: ManifestFormat,
+    pub launch: LaunchStrategy,
+    pub dependencies: Vec<Dependency>,
+}
+impl Install {
+    pub fn sdk_supported(&self, hash: &str) -> bool {
+        self.sdk_supported.iter().any(|h| h == hash)
+    }
+    pub fn needs(&self, dependency: Dependency) -> bool {
+        self.dependencies.contains(&dependency)
+    }
+}
+impl Game {
+    /// Install data, or a clear error for news-only games.
+    pub fn install(&self) -> Result<&Install> {
+        self.install
+            .as_ref()
+            .ok_or_else(|| Error::new("errors.install.notSupported"))
+    }
+}
+pub fn parse(text: &str) -> std::result::Result<Catalog, serde_json::Error> {
+    serde_json::from_str(text)
+}
+pub fn all() -> &'static [Game] {
+    static CACHE: OnceLock<Catalog> = OnceLock::new();
+    &CACHE
+        .get_or_init(|| parse(CATALOG).expect("games/catalog.json is validated by tests"))
+        .games
+}
+pub fn get(id: &str) -> Option<&'static Game> {
+    all().iter().find(|g| g.id == id)
+}
+/// The game the single-installation engine manages until multi-game state exists.
+pub fn primary() -> &'static Game {
+    all().first().expect("the catalog lists at least one game")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    const EN: &str = include_str!("../../../src/locales/en.json");
+    const ES: &str = include_str!("../../../src/locales/es.json");
+    fn hostname(host: &str) -> bool {
+        !host.is_empty()
+            && host.len() <= 253
+            && host.split('.').count() >= 2
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    }
+    fn relative(path: &str) -> bool {
+        !path.is_empty()
+            && !path.starts_with('/')
+            && !path.contains('\\')
+            && !path.contains(':')
+            && path
+                .split('/')
+                .all(|part| !part.is_empty() && part != "." && part != "..")
+    }
+    fn sha256(hash: &str) -> bool {
+        hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+    fn folder(name: &str) -> bool {
+        relative(name) && !name.contains('/')
+    }
+    #[test]
+    fn catalog_is_valid() {
+        let en: serde_json::Value = serde_json::from_str(EN).unwrap();
+        let es: serde_json::Value = serde_json::from_str(ES).unwrap();
+        assert!(!all().is_empty());
+        assert_eq!(primary().id, "chaos-zero-nightmare");
+        let mut ids = HashSet::new();
+        let mut stove = HashSet::new();
+        for g in all() {
+            assert!(ids.insert(&g.id), "duplicate id");
+            assert!(stove.insert(&g.stove_id), "duplicate stove id");
+            assert!(get(&g.id).is_some());
+            assert!(
+                !g.id.is_empty()
+                    && g.id
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            );
+            assert!(
+                !g.stove_id.is_empty()
+                    && g.stove_id
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            );
+            assert!(!g.title.is_empty());
+            assert!(!g.brand.publisher.is_empty() && !g.brand.hero.is_empty());
+            assert!(g.brand.artwork.starts_with('/') && relative(&g.brand.artwork[1..]));
+            for language in ["en", "es"] {
+                assert!(
+                    g.brand.tagline.get(language).is_some_and(|t| !t.is_empty()),
+                    "{} tagline {language}",
+                    g.id
+                );
+            }
+            if let Some(news) = &g.news {
+                assert!(
+                    news.page.starts_with("https://page.onstove.com/")
+                        && news.page.ends_with('/')
+                        && !news.page.contains(['?', '#', '\\', ' '])
+                        && news.page.len() > "https://page.onstove.com//".len()
+                );
+                assert!(news.channel > 0 && !news.language.is_empty());
+                assert!(!news.boards.is_empty());
+                let mut boards = HashSet::new();
+                for b in &news.boards {
+                    assert!(boards.insert(b.id), "duplicate board");
+                    assert!(!b.grades.is_empty() && b.grades.iter().all(|g| !g.is_empty()));
+                    let key = format!("news.category.{}", b.category);
+                    assert!(en.get(&key).is_some(), "en lacks {key}");
+                    assert!(es.get(&key).is_some(), "es lacks {key}");
+                }
+            }
+            if let Some(i) = &g.install {
+                assert!(folder(&i.folder));
+                assert!(relative(&i.loader) && relative(&i.sdk));
+                assert!(hostname(&i.cdn));
+                assert!(sha256(&i.sdk_fresh_install));
+                assert!(i.sdk_supported.iter().all(|h| sha256(h)));
+                assert!(i.sdk_supported(&i.sdk_fresh_install));
+                assert!(i
+                    .boot_files
+                    .iter()
+                    .all(|f| relative(f) && *f == f.to_lowercase()));
+                assert!(!i.process_hints.is_empty());
+                assert!(i
+                    .process_hints
+                    .iter()
+                    .all(|h| !h.is_empty() && *h == h.to_lowercase()));
+                assert!(i.upf.locale.len() == 2);
+            }
+        }
+    }
+    #[test]
+    fn news_only_games_reject_install_paths() {
+        let synthetic = parse(
+            r#"{"games":[{"id":"x","stove_id":"STOVE_X","title":"X","brand":{"publisher":"P","hero":["X"],"artwork":"/x.webp","tagline":{"en":"a","es":"b"}}}]}"#,
+        )
+        .unwrap();
+        let game = &synthetic.games[0];
+        assert_eq!(
+            game.install().unwrap_err().key,
+            "errors.install.notSupported"
+        );
+        assert!(parse(r#"{"games":[{"unknown":1}]}"#).is_err());
+    }
+}

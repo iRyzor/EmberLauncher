@@ -1,0 +1,50 @@
+{
+  "games": [
+    {
+      "id": "chaos-zero-nightmare",
+      "stove_id": "STOVE_CHAOSZERO",
+      "title": "Chaos Zero Nightmare",
+      "brand": {
+        "publisher": "SMILEGATE · SUPER CREATIVE",
+        "hero": ["CHAOS ZERO", "NIGHTMARE"],
+        "artwork": "/chaos-keyart.webp",
+        "tagline": {
+          "en": "Zero Out All Despair!",
+          "es": "¡Acaba con toda desesperación!"
+        }
+      },
+      "news": {
+        "channel": 11034,
+        "language": "en",
+        "page": "https://page.onstove.com/chaoszeronightmare/en/view/",
+        "boards": [
+          { "id": 139238, "category": "announcements", "grades": ["official"] },
+          { "id": 142421, "category": "updates", "grades": ["official"] },
+          { "id": 142488, "category": "incidents", "grades": ["official"] },
+          { "id": 139239, "category": "teamNotes", "grades": ["official"] }
+        ]
+      },
+      "install": {
+        "folder": "ChaosZeroNightmare",
+        "loader": "bin/ucldr_chaoszeronightmare_gl_loader_x64.exe",
+        "sdk": "bin/BaseSDK.dll",
+        "boot_files": [
+          "bin/basesdk.dll",
+          "bin/ucldr_chaoszeronightmare_gl_loader_x64.exe",
+          "bin/ssr-stove-shield.exe"
+        ],
+        "cdn": "chaoszero-dl.game.onstove.com",
+        "sdk_fresh_install": "9cdd65384a99f8905477b853370c81f268d94d5ba765d5781590e6ffbed0d86a",
+        "sdk_supported": [
+          "9cdd65384a99f8905477b853370c81f268d94d5ba765d5781590e6ffbed0d86a",
+          "ab7a50b44ca863dea1b4f0e9186175a53dddc5f48fac2b701031a8be0bd1a121"
+        ],
+        "process_hints": ["chaoszeronightmare"],
+        "upf": { "locale": "kr", "type_code": 1 },
+        "manifest_format": "dpms-v1",
+        "launch": "stove-loader-shield",
+        "dependencies": ["webview2"]
+      }
+    }
+  ]
+}

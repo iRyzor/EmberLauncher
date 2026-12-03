@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { newsPages } from "./games";
 // Engine messages are catalog keys plus parameters; the UI owns all wording.
 export type Message = { key: string; params?: Record<string, string | number> };
 export function isMessage(value: unknown): value is Message {
@@ -134,12 +135,14 @@ export function newsRequest(
     ...(articleId ? { article_id: articleId } : {}),
   });
 }
+// A news link is `<catalog news page><digits>`; nothing else may be opened.
+export function isNewsLink(url: string): boolean {
+  return newsPages.some(
+    (page) => url.startsWith(page) && /^\d{1,20}$/.test(url.slice(page.length)),
+  );
+}
 export async function openNewsOriginal(url: string) {
-  if (
-    !/^https:\/\/page\.onstove\.com\/chaoszeronightmare\/en\/view\/\d{1,20}$/.test(
-      url,
-    )
-  )
+  if (!isNewsLink(url))
     throw new ApiError({ key: "errors.news.linkNotAllowed" });
   if ("__TAURI_INTERNALS__" in window) return invoke("open_news_link", { url });
   window.open(url, "_blank", "noopener,noreferrer");

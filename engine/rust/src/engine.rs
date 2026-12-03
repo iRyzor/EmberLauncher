@@ -94,7 +94,7 @@ impl Engine {
                 if let Some(path) = pointer["directory"].as_str() {
                     let path = PathBuf::from(path);
                     if path.starts_with(&engine.staging) && fs::physical(&path).is_ok() {
-                        if let Ok(review) = updates::summary(&path) {
+                        if let Ok(review) = updates::summary(i.game, &path) {
                             if review["installed_version"].as_u64()
                                 == Some(engine.local["distribution_version"].as_u64().unwrap_or(0))
                             {
@@ -109,10 +109,12 @@ impl Engine {
     }
     fn ready_client(&mut self) -> Result<()> {
         if self.client.is_none() {
-            let i = self
-                .installation
-                .as_ref()
-                .ok_or_else(|| Error::new("errors.install.selectInSettings"))?;
+            let i = self.installation.as_ref().ok_or_else(|| {
+                Error::with(
+                    "errors.install.selectInSettings",
+                    json!({"game": crate::games::primary().title}),
+                )
+            })?;
             self.client = Some(Client::new(i)?);
         }
         Ok(())
@@ -226,10 +228,11 @@ impl Engine {
                 Some("launch_preparing" | "launch_waiting_sdk")
             )
         }) && !running;
-        let review = self
-            .prepared
-            .as_ref()
-            .and_then(|p| updates::summary(p).ok());
+        let review = self.prepared.as_ref().and_then(|p| {
+            self.installation
+                .as_ref()
+                .and_then(|i| updates::summary(i.game, p).ok())
+        });
         if review.is_none() && self.prepared.is_some() {
             self.prepared = None;
         }
@@ -252,7 +255,7 @@ impl Engine {
             default.parent().and_then(Path::parent)
         };
         let region = crate::region::Region::load();
-        json!({"remember_session":self.remember_session,"account_warning":self.account_warning,"country":region.country,"system_language":region.language,"phase":phase,"detail":detail,"image":self.image,"connected":self.session.is_some(),"reauth_required":self.reauth,"version":self.local["distribution_version"],"updates":self.updates,"job":self.job,"prepared":self.prepared.is_some(),"resumable_download":download::pending(i,&self.staging),"prepared_summary":review,"recovery_needed":updates::recovery(i),"root":self.root,"suggested_prefix":suggested,"platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},"native_game":cfg!(windows),"runtime_prefix":i.map(|i|&i.prefix),"game_directory":i.map(Installation::game),"runner":self.runner,"runners":if cfg!(windows){vec![]}else{runtime::runners_cached().into_iter().map(|(n,p,k)|json!({"name":n,"path":p,"kind":k})).collect()},"env":install::settings()["env"].as_str().unwrap_or(""),"game_installed":game_installed,"fresh_destination":i.is_some_and(|i|!i.game().exists()),"game_running":running,"game_starting":starting})
+        json!({"remember_session":self.remember_session,"account_warning":self.account_warning,"country":region.country,"system_language":region.language,"phase":phase,"detail":detail,"image":self.image,"connected":self.session.is_some(),"reauth_required":self.reauth,"version":self.local["distribution_version"],"updates":self.updates,"job":self.job,"prepared":self.prepared.is_some(),"resumable_download":download::pending(i,&self.staging),"prepared_summary":review,"recovery_needed":updates::recovery(i),"root":self.root,"suggested_prefix":suggested,"platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},"native_game":cfg!(windows),"runtime_prefix":i.map(|i|&i.prefix),"game_directory":i.map(Installation::game_dir),"runner":self.runner,"runners":if cfg!(windows){vec![]}else{runtime::runners_cached().into_iter().map(|(n,p,k)|json!({"name":n,"path":p,"kind":k})).collect()},"env":install::settings()["env"].as_str().unwrap_or(""),"game_installed":game_installed,"fresh_destination":i.is_some_and(|i|!i.game_dir().exists()),"game_running":running,"game_starting":starting})
     }
     fn select(&mut self, i: Installation, runner: String) -> Result<()> {
         let local = updates::installed(Some(&i))?;
@@ -408,17 +411,19 @@ impl Engine {
                     .client
                     .as_ref()
                     .unwrap()
-                    .authenticated(&mut self.session, |c, s| c.game(s));
+                    .authenticated(&mut self.session, |c, s| c.game(s, i.game));
                 if !result.as_ref().is_err_and(|error| error.expired) {
                     self.persist_session();
                 }
                 let tokens = result?;
+                let gds = self.client.as_ref().unwrap().region.gds()?;
                 self.tracker = Some(Tracker::new(i.clone())?);
                 self.launcher = Some(Launcher::start(
                     i,
                     self.runner.clone(),
                     self.helper.clone(),
                     tokens,
+                    gds,
                 )?);
             }
             "cancel_download" => {
@@ -778,8 +783,8 @@ impl Worker {
                     .client
                     .as_ref()
                     .ok_or_else(Error::expired)?
-                    .authenticated(&mut self.session, |c, s| c.published(s, installed))?;
-                let published = updates::published(&raw, installed)?;
+                    .authenticated(&mut self.session, |c, s| c.published(s, i.game, installed))?;
+                let published = updates::published(i.game, &raw, installed)?;
                 let mut public = published.clone();
                 public.as_object_mut().unwrap().remove("project_url");
                 self.new_updates = Some(public.clone());
@@ -839,8 +844,8 @@ impl Worker {
                 let version = self.local["distribution_version"]
                     .as_u64()
                     .ok_or_else(|| Error::new("errors.updates.unknownInstalledVersion"))?;
-                let raw = crate::manifest::fetch(version, None)?;
-                let plan = crate::manifest::plan(&i.game(), &raw, version)?;
+                let raw = crate::manifest::fetch(i.game, version, None)?;
+                let plan = crate::manifest::plan(i.game, &i.game_dir(), &raw, version)?;
                 let files = plan["entries"].as_array().unwrap();
                 Ok(
                     json!({"matching":files.iter().filter(|x|x["kind"]=="F"&&x["status"]=="matching").count(),"files":files.iter().filter(|x|x["kind"]=="F").count(),"download_bytes":plan["download_bytes"],"blocked":plan["blocked"]}),
@@ -881,7 +886,7 @@ fn progress(shared: &Shared, value: Value) {
     }
 }
 pub fn uninstall(i: &Installation, confirmed: &str) -> Result<Value> {
-    let game = i.game();
+    let game = i.game_dir();
     require(
         confirmed == game.to_string_lossy(),
         "errors.install.selectedChanged",

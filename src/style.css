@@ -152,7 +152,7 @@ a {
   height: 42px;
   flex-shrink: 0;
   border-radius: 5px;
-  background: url("/chaos-keyart.webp") 75% 20% / auto 100%;
+  background: var(--game-art) 75% 20% / auto 100%;
 }
 .sidebar-bottom {
   margin-top: auto;
@@ -336,7 +336,7 @@ h1 {
   position: absolute;
   z-index: -3;
   inset: 0;
-  background: url("/chaos-keyart.webp") 67% 30% / cover;
+  background: var(--game-art) 67% 30% / cover;
   transform: scale(1.05);
 }
 .hero-shade {
@@ -620,7 +620,7 @@ footer b {
   height: 190px;
   flex-shrink: 0;
   border-radius: 8px;
-  background: url("/chaos-keyart.webp") 78% 35% / auto 100%;
+  background: var(--game-art) 78% 35% / auto 100%;
 }
 .update-info h2 {
   font-size: 24px;

@@ -82,13 +82,28 @@ async fn engine_request(
     }
     serde_json::from_str(&response).map_err(|_| fail("errors.engine.invalidResponse"))
 }
+/// News pages come from the compiled-in game catalog; nothing else may be opened.
+fn news_link_allowed(url: &str, catalog: &str) -> bool {
+    let Ok(catalog) = serde_json::from_str::<Value>(catalog) else {
+        return false;
+    };
+    let Some(games) = catalog["games"].as_array() else {
+        return false;
+    };
+    games
+        .iter()
+        .filter_map(|game| game["news"]["page"].as_str())
+        .any(|page| {
+            page.starts_with("https://page.onstove.com/")
+                && page.ends_with('/')
+                && url.strip_prefix(page).is_some_and(|id| {
+                    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+                })
+        })
+}
 #[tauri::command]
 fn open_news_link(url: String) -> Result<(), Value> {
-    let prefix = "https://page.onstove.com/chaoszeronightmare/en/view/";
-    let id = url
-        .strip_prefix(prefix)
-        .ok_or_else(|| fail("errors.news.linkNotAllowed"))?;
-    if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
+    if !news_link_allowed(&url, include_str!("../../games/catalog.json")) {
         return Err(fail("errors.news.linkNotAllowed"));
     }
     open_external(&url)
@@ -181,4 +196,41 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Ember Launcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::news_link_allowed;
+    const CATALOG: &str = include_str!("../../games/catalog.json");
+    const TWO: &str = r#"{"games":[{"news":{"page":"https://page.onstove.com/a/en/view/"}},{"id":"x"},{"news":{"page":"https://page.onstove.com/b/en/view/"}}]}"#;
+    #[test]
+    fn only_catalog_pages_with_numeric_ids_open() {
+        assert!(news_link_allowed(
+            "https://page.onstove.com/chaoszeronightmare/en/view/12345",
+            CATALOG
+        ));
+        assert!(news_link_allowed(
+            "https://page.onstove.com/b/en/view/9",
+            TWO
+        ));
+        for url in [
+            "https://page.onstove.com/chaoszeronightmare/en/view/",
+            "https://page.onstove.com/chaoszeronightmare/en/view/1a",
+            "https://page.onstove.com/chaoszeronightmare/en/view/1?x=1",
+            "https://page.onstove.com/chaoszeronightmare/en/view/123456789012345678901",
+            "https://page.onstove.com/other/en/view/1",
+            "http://page.onstove.com/chaoszeronightmare/en/view/1",
+            "https://evil.example/https://page.onstove.com/chaoszeronightmare/en/view/1",
+        ] {
+            assert!(!news_link_allowed(url, CATALOG), "{url}");
+        }
+        assert!(!news_link_allowed(
+            "https://page.onstove.com/a/en/view/1",
+            "{}"
+        ));
+        assert!(!news_link_allowed(
+            "https://page.onstove.com/a/en/view/1",
+            "not json"
+        ));
+    }
 }
