@@ -2,7 +2,7 @@
   <img src="public/ember.svg" width="64" alt="Ember logo" />
   <h1>Ember Launcher</h1>
   <p>A standalone alternative STOVE launcher for Linux and Windows.</p>
-  <p>Currently supports <strong>Chaos Zero Nightmare</strong>; Epic Seven shows news only.</p>
+  <p>Currently supports <strong>Chaos Zero Nightmare</strong>; Epic Seven is experimental (installable, launch untested on Linux, uses XIGNCODE3).</p>
   <p><a href="https://github.com/iRyzor/EmberLauncher/releases">Download the beta</a> · <a href="docs/BUILDING.md">Build from source</a> · <a href="https://github.com/iRyzor/EmberLauncher/issues">Report an issue</a></p>
 </div>
 
@@ -46,7 +46,7 @@ You do not need Python or Node.js to run a downloaded package. See [compatibilit
 
 ![Ember game library](docs/screenshots/library.png)
 
-A focused library, installation controls and official announcements in one place. Chaos Zero Nightmare is the only game that can be installed and launched today; Epic Seven currently shows news only, and support for other titles is not implied.
+A focused library, installation controls and official announcements in one place. Chaos Zero Nightmare is the only game with tested install and launch support. Epic Seven is experimental: it can be installed, but launching it on Linux is untested and it uses the XIGNCODE3 anti-cheat, so Ember asks for confirmation first. Support for other titles is not implied.
 
 ## Your account stays on your device
 
