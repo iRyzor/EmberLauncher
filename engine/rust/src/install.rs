@@ -208,7 +208,13 @@ pub fn save_game_overrides(id: &str, overrides: &Value) -> Result<()> {
                 parse_env(text)?;
                 value["games"][id][key] = json!(text);
             }
-            Some(text) if !text.is_empty() => value["games"][id][key] = json!(text),
+            Some(text) if !text.is_empty() => {
+                require(
+                    cfg!(windows) || crate::runtime::resolve(text).is_some(),
+                    "errors.runtime.wineNotFound",
+                )?;
+                value["games"][id][key] = json!(text);
+            }
             _ if item.is_null() || item.as_str() == Some("") => {
                 if let Some(game) = value["games"][id].as_object_mut() {
                     game.remove(key);

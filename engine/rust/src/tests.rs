@@ -1318,7 +1318,7 @@ fn launch_is_allowed_while_a_job_runs_for_another_game() {
     let (_f, shared) = two_games();
     connect(&shared);
     shared.lock().unwrap().job =
-        json!({"kind":"prepare","game_id":bid(),"running":true,"error":null,"result":null});
+        json!({"kind":"apply_update","game_id":bid(),"running":true,"error":null,"result":null});
     // Game A is not touched by the job: it proceeds past the job check (and stops later).
     let a = engine::Engine::dispatch(&shared, "launch", &ctx());
     assert_ne!(error_key(&a), "errors.engine.waitForOperation");
@@ -1566,7 +1566,7 @@ fn per_game_runner_and_environment_override_the_defaults() {
     );
     fs::atomic_json(
         &install::config().join("settings.json"),
-        &json!({"root":f.i.root,"runner":"global-wine","env":"A=1","games":{bid():{"runner":"special-wine","env":"B=2\nC=3"}}}),
+        &json!({"root":f.i.root,"runner":"global-wine","env":"A=1","games":{bid():{"runner":"sh","env":"B=2\nC=3"}}}),
     )
     .unwrap();
     let e = shared.lock().unwrap();
@@ -1579,7 +1579,7 @@ fn per_game_runner_and_environment_override_the_defaults() {
         )
     );
     let b = e.runner_for(bid());
-    assert_eq!(b.path, "special-wine");
+    assert_eq!(b.path, "sh");
     assert_eq!(
         b.env,
         vec![
@@ -1589,9 +1589,9 @@ fn per_game_runner_and_environment_override_the_defaults() {
     );
     drop(e);
     let state = engine::Engine::dispatch(&shared, "state", &json!({}));
-    assert_eq!(state["games"][bid()]["runner"], "special-wine");
+    assert_eq!(state["games"][bid()]["runner"], "sh");
     assert_eq!(state["games"][bid()]["env"], "B=2\nC=3");
-    assert_eq!(state["games"][bid()]["runner_override"], "special-wine");
+    assert_eq!(state["games"][bid()]["runner_override"], "sh");
     assert_eq!(
         state["games"][gid()]["runner_override"],
         serde_json::Value::Null
@@ -1601,12 +1601,12 @@ fn per_game_runner_and_environment_override_the_defaults() {
     let state = engine::Engine::dispatch(
         &shared,
         "settings",
-        &json!({"game_id":gid(),"overrides":{"runner":"mine","env":"D=4"}}),
+        &json!({"game_id":gid(),"overrides":{"runner":"env","env":"D=4"}}),
     );
     assert!(state["error"].is_null(), "{state}");
-    assert_eq!(state["games"][gid()]["runner"], "mine");
+    assert_eq!(state["games"][gid()]["runner"], "env");
     assert_eq!(state["games"][gid()]["env"], "D=4");
-    assert_eq!(state["games"][bid()]["runner"], "special-wine");
+    assert_eq!(state["games"][bid()]["runner"], "sh");
     let state = engine::Engine::dispatch(
         &shared,
         "settings",
@@ -1618,7 +1618,7 @@ fn per_game_runner_and_environment_override_the_defaults() {
         serde_json::Value::Null
     );
     assert_eq!(state["games"][bid()]["env"], "A=1");
-    assert_eq!(install::settings()["games"][gid()]["runner"], "mine");
+    assert_eq!(install::settings()["games"][gid()]["runner"], "env");
     assert!(install::settings()["games"].get(bid()).is_none());
     // The environment is validated and an invalid one is not saved.
     let state = engine::Engine::dispatch(
@@ -1628,5 +1628,82 @@ fn per_game_runner_and_environment_override_the_defaults() {
     );
     assert_eq!(error_key(&state), "errors.install.wineprefixManaged");
     assert_eq!(install::settings()["games"][gid()]["env"], "D=4");
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn a_session_job_blocks_launch_of_every_game() {
+    let (_f, shared) = two_games();
+    connect(&shared);
+    for kind in [
+        "prepare",
+        "check_updates",
+        "renew_session",
+        "restore_account",
+    ] {
+        shared.lock().unwrap().job =
+            json!({"kind":kind,"game_id":gid(),"running":true,"error":null,"result":null});
+        let state = engine::Engine::dispatch(&shared, "launch", &json!({"game_id":bid()}));
+        assert_eq!(
+            error_key(&state),
+            "errors.engine.waitForOperation",
+            "{kind}"
+        );
+    }
+    // A job that does not touch the session leaves other games alone.
+    shared.lock().unwrap().job =
+        json!({"kind":"apply_update","game_id":gid(),"running":true,"error":null,"result":null});
+    let state = engine::Engine::dispatch(&shared, "launch", &json!({"game_id":bid()}));
+    assert_ne!(error_key(&state), "errors.engine.waitForOperation");
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn bootstrap_job_is_global_and_blocks_every_launch() {
+    let (f, shared) = two_games();
+    connect(&shared);
+    let prefix = f.temp.path().join("newprefix");
+    let state = engine::Engine::dispatch(
+        &shared,
+        "bootstrap",
+        &json!({"prefix":prefix,"runner":"sh","game_id":bid()}),
+    );
+    assert!(state["error"].is_null(), "{state}");
+    assert!(state["job"]["game_id"].is_null(), "{state}");
+    shared.lock().unwrap().job =
+        json!({"kind":"bootstrap","game_id":null,"running":true,"error":null,"result":null});
+    for id in [gid(), bid()] {
+        let state = engine::Engine::dispatch(&shared, "launch", &json!({"game_id":id}));
+        assert_eq!(error_key(&state), "errors.engine.waitForOperation");
+    }
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn prepare_dependencies_is_refused_while_another_game_runs() {
+    let (_f, shared) = two_games();
+    shared
+        .lock()
+        .unwrap()
+        .games
+        .get_mut(bid())
+        .unwrap()
+        .launcher = Some(launch::Launcher::testing());
+    let state = engine::Engine::dispatch(&shared, "prepare_dependencies", &ctx());
+    assert_eq!(error_key(&state), "errors.processes.closeGameBeforeModify");
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+#[test]
+fn an_unresolvable_runner_override_is_rejected() {
+    let (_f, shared) = two_games();
+    let state = engine::Engine::dispatch(
+        &shared,
+        "settings",
+        &json!({"game_id":gid(),"overrides":{"runner":"/nonexistent/wine-xyz"}}),
+    );
+    if !cfg!(windows) {
+        assert_eq!(error_key(&state), "errors.runtime.wineNotFound");
+    }
     *install::TEST_LOCATION.lock().unwrap() = None;
 }

@@ -215,7 +215,13 @@ function App() {
   // (or on no game, like preparing a prefix); other games can still start and stop.
   const jobHere = !state.job?.game_id || state.job.game_id === focus?.id;
   const jobGame = games.find((g) => g.id === state.job?.game_id);
-  const launchBlocked = busy || (!!state.job?.running && jobHere);
+  const sessionJob =
+    !!state.job?.running &&
+    ["restore_account", "renew_session", "check_updates", "prepare"].includes(
+      state.job.kind,
+    );
+  const launchBlocked =
+    busy || (!!state.job?.running && (jobHere || sessionJob));
   const panelJob = jobHere ? state.job : undefined;
   const jobOf = (kind: string) =>
     state.job?.kind === kind && jobHere ? state.job : undefined;

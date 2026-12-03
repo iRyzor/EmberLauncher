@@ -256,10 +256,19 @@ impl Engine {
     fn busy(&self) -> bool {
         self.job["running"] == true
     }
-    /// A launch is blocked by a job on the same game or by one without a game (account and
-    /// prefix jobs); a job on another game does not touch this game's files.
+    /// Whether the running job uses (and may rotate) the shared account session.
+    fn job_uses_session(&self) -> bool {
+        self.busy()
+            && matches!(
+                self.job["kind"].as_str(),
+                Some("restore_account" | "renew_session" | "check_updates" | "prepare")
+            )
+    }
+    /// A launch is blocked by a job on the same game, by one without a game (account and
+    /// prefix jobs) and by any job using the session (a launch refreshes it too).
     fn launch_blocked(&self, id: &str) -> bool {
-        self.busy() && self.job["game_id"].as_str().is_none_or(|job| job == id)
+        self.busy()
+            && (self.job_uses_session() || self.job["game_id"].as_str().is_none_or(|job| job == id))
     }
     /// Whether any game is starting, running or being closed.
     fn any_active(&mut self) -> Result<bool> {
@@ -435,7 +444,8 @@ impl Engine {
         let mut staged = Vec::new();
         for (id, g) in &self.games {
             let i = Installation::discover_for(g.game, root).ok();
-            let local = updates::installed(g.game, i.as_ref())?;
+            let local = updates::installed(g.game, i.as_ref())
+                .unwrap_or(json!({"distribution_version":null}));
             staged.push((*id, i, local));
         }
         let any = staged
@@ -454,7 +464,7 @@ impl Engine {
             g.local = local;
             g.prepared = None;
             g.updates = Value::Null;
-            self.save_prepared(id)?;
+            let _ = self.save_prepared(id);
         }
         self.client = None;
         self.image = None;
@@ -750,8 +760,9 @@ impl Engine {
                     let runner = text(payload, "runner");
                     self.check_root_change(&root, &runner, payload)?;
                     let i = self.existing_installation(Path::new(&root), id)?;
-                    if self.session.is_some() && !auth::has_profile(&i) {
-                        // Keep the signed-in identity valid under the new root.
+                    if self.session.is_some() {
+                        // The session was minted under the current profile; the new root
+                        // must carry the same one.
                         if let Some(old) = self.any_installation() {
                             auth::transfer(old, &i)?;
                         }
@@ -827,7 +838,9 @@ impl Engine {
         game: Option<&'static Game>,
         payload: &Value,
     ) -> Result<()> {
-        let id = game.map(|g| g.id.as_str());
+        // Account and prefix jobs are global: they never carry a game in the job slot.
+        let global = matches!(action, "bootstrap" | "renew_session" | "restore_account");
+        let id = game.filter(|_| !global).map(|g| g.id.as_str());
         require(!self.busy(), "errors.engine.operationInProgress")?;
         if action == "restore_account" {
             require(
@@ -842,14 +855,18 @@ impl Engine {
             require(self.session.is_some(), "auth.connectToContinue")?;
             self.ready_client()?;
         }
-        if let Some(id) = id.filter(|_| {
-            matches!(
-                action,
-                "apply_update" | "recover_update" | "prepare_dependencies" | "uninstall"
-            )
-        }) {
+        if let Some(id) =
+            id.filter(|_| matches!(action, "apply_update" | "recover_update" | "uninstall"))
+        {
             require(
                 !self.game_mut(id)?.active()?,
+                "errors.processes.closeGameBeforeModify",
+            )?;
+        }
+        if action == "prepare_dependencies" {
+            // Installers run in the Wine prefix shared by every game.
+            require(
+                !self.any_active()?,
                 "errors.processes.closeGameBeforeModify",
             )?;
         }
@@ -944,6 +961,10 @@ impl Engine {
                     action.as_str(),
                     "restore_account" | "renew_session" | "check_updates" | "prepare"
                 );
+                // Whether the session is still the one this job started with.
+                let session_unchanged = !uses_session
+                    || e.session.is_none()
+                    || session_hash(&e.session) == worker.session_start;
                 if e.closed {
                     // Closing the window must not discard an already rotated refresh token.
                     if uses_session {
@@ -992,6 +1013,16 @@ impl Engine {
                     }
                 }
                 if let Some(i) = worker.new_installation.take() {
+                    match e.any_active() {
+                        Ok(false) => {}
+                        other => {
+                            let error = other.err().unwrap_or_else(|| {
+                                Error::new("errors.install.closeGameBeforeChangeInstall")
+                            });
+                            e.job = json!({"kind":action,"game_id":worker.game_id,"running":false,"error":error.message(),"result":null});
+                            return;
+                        }
+                    }
                     let runner = worker.new_runner.take().unwrap_or_else(|| e.runner.clone());
                     if let Err(error) = e.select_root(&i.root, runner) {
                         e.job = json!({"kind":action,"game_id":worker.game_id,"running":false,"error":error.message(),"result":null});
@@ -1032,7 +1063,7 @@ impl Engine {
                     Ok(result) => e.job["result"] = result,
                     Err(error) if error.cancelled => e.job["result"] = json!({"cancelled":true}),
                     Err(error) => {
-                        if error.expired {
+                        if error.expired && session_unchanged {
                             e.expire();
                         }
                         e.job["error"] = error.message();
