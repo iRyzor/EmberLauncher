@@ -11,19 +11,35 @@ use std::{
     process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
-pub fn command(runner: &str, prefix: &Path, exe: impl AsRef<std::ffi::OsStr>) -> Command {
+/// A Wine/Proton executable plus the extra environment it runs with. The effective
+/// values are resolved per game (game override, else the global default).
+#[derive(Clone, Debug)]
+pub struct Runner {
+    pub path: String,
+    pub env: Vec<(String, String)>,
+}
+impl Runner {
+    pub fn new(path: impl Into<String>, env: Vec<(String, String)>) -> Self {
+        Self {
+            path: path.into(),
+            env,
+        }
+    }
+}
+pub fn command(runner: &Runner, prefix: &Path, exe: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut c = if cfg!(windows) {
         Command::new(exe)
     } else {
-        let dist = proton_dist(Path::new(runner));
-        let mut c = Command::new(resolve(runner).unwrap_or_else(|| runner.into()));
+        let dist = proton_dist(Path::new(&runner.path));
+        let mut c =
+            Command::new(resolve(&runner.path).unwrap_or_else(|| runner.path.clone().into()));
         c.arg(exe)
             .env("WINEPREFIX", prefix)
             .env("WINEDEBUG", "-all");
         if let Some(dist) = dist {
             proton_env(&mut c, &dist);
         }
-        c.envs(crate::install::extra_env());
+        c.envs(runner.env.iter().cloned());
         c
     };
     c.stdin(Stdio::null())
@@ -223,7 +239,7 @@ pub fn run(command: &mut Command, seconds: u64) -> Result<ExitStatus> {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
-pub fn probe(i: &Installation, runner: &str, helper: &Path) -> Option<String> {
+pub fn probe(i: &Installation, runner: &Runner, helper: &Path) -> Option<String> {
     let sdk = i.game_dir().join("bin/WebView2Loader.dll");
     if !sdk.is_file() {
         return None;
@@ -313,7 +329,7 @@ pub(crate) fn files_in(folders: &[PathBuf]) -> bool {
         })
     })
 }
-pub fn require_runtime(i: &Installation, runner: &str, helper: &Path) -> Result<()> {
+pub fn require_runtime(i: &Installation, runner: &Runner, helper: &Path) -> Result<()> {
     for dependency in &i.install.dependencies {
         match dependency {
             Dependency::Webview2 => {
@@ -430,7 +446,7 @@ fn installer(progress: &mut impl FnMut(Value)) -> Result<PathBuf> {
 /// Installs every runtime component the game declares and merges the reports.
 pub fn prepare(
     i: &Installation,
-    runner: &str,
+    runner: &Runner,
     helper: &Path,
     mut progress: impl FnMut(Value),
 ) -> Result<Value> {
@@ -449,7 +465,7 @@ pub fn prepare(
 }
 fn prepare_webview2(
     i: &Installation,
-    runner: &str,
+    runner: &Runner,
     helper: &Path,
     mut progress: impl FnMut(Value),
 ) -> Result<Value> {

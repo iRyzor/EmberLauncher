@@ -382,7 +382,7 @@ pub(crate) fn fresh_checked(
     receipt: &Value,
     sdk_hash: &str,
 ) -> Result<Value> {
-    Installation::fresh(&i.root)?;
+    Installation::fresh_for(i.game, &i.root)?;
     processes::idle(i)?;
     require(
         receipt["distribution_version"] == 0
@@ -425,7 +425,7 @@ pub(crate) fn fresh_checked(
     let parent = i.game_dir().parent().unwrap().to_owned();
     let parent_dir = fs::directory(&parent, true)?;
     let _lock = fs::Lock::at(&parent_dir, ".ember-install.lock")?;
-    Installation::fresh(&i.root)?;
+    Installation::fresh_for(i.game, &i.root)?;
     let build = tempfile::Builder::new()
         .prefix(".ember-install-")
         .tempdir_in(&parent)?;
@@ -458,7 +458,7 @@ pub(crate) fn fresh_checked(
         "errors.transaction.newInstallFailedVerification",
     )?;
     processes::idle(i)?;
-    Installation::fresh(&i.root)?;
+    Installation::fresh_for(i.game, &i.root)?;
     fs::publish(build.path(), &i.game_dir())?;
     Ok(
         json!({"installed":true,"version":version,"verified_files":records.iter().filter(|x|x["kind"]=="F").count()}),

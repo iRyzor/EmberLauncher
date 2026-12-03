@@ -113,7 +113,8 @@ pub fn all() -> &'static [Game] {
 pub fn get(id: &str) -> Option<&'static Game> {
     all().iter().find(|g| g.id == id)
 }
-/// The game the single-installation engine manages until multi-game state exists.
+/// The first catalog game: the default for command-line tools and for state written
+/// before games had ids (the pending-update pointer).
 pub fn primary() -> &'static Game {
     all().first().expect("the catalog lists at least one game")
 }

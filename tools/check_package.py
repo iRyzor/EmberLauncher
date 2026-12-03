@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix="ember-package-check-") as folder:
     responses = [json.loads(line) for line in result.stdout.splitlines()]
     assert len(responses) == 2
     assert responses[0]["connected"] is False
-    assert responses[0]["game_installed"] is False
+    assert responses[0]["games"] and all(not game["game_installed"] for game in responses[0]["games"].values())
     assert responses[0]["platform"] == sys.platform
     assert not (temporary / "missing-library").exists()
 print("Bundled engine state/shutdown: OK; no account or game accessed")

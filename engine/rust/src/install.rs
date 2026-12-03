@@ -10,7 +10,8 @@ pub struct Installation {
     pub install: &'static games::Install,
 }
 impl Installation {
-    /// The single installation the engine manages today is the primary catalog game.
+    /// The primary catalog game's installation (test convenience).
+    #[cfg(test)]
     pub fn discover(path: &Path) -> Result<Self> {
         Self::discover_for(games::primary(), path)
     }
@@ -73,6 +74,7 @@ impl Installation {
             relative.to_string_lossy().replace('/', "\\")
         ))
     }
+    #[cfg(test)]
     pub fn fresh(path: &Path) -> Result<Self> {
         Self::fresh_for(games::primary(), path)
     }
@@ -181,6 +183,54 @@ pub fn extra_env() -> Vec<(String, String)> {
         .and_then(|text| parse_env(text).ok())
         .unwrap_or_default()
 }
+/// A per-game override from `settings.json` (`games.<id>.<key>`); `None` means "use the default".
+pub fn game_override(settings: &Value, id: &str, key: &str) -> Option<String> {
+    settings["games"][id][key].as_str().map(String::from)
+}
+/// The environment a game runs with: its own override, else the global default.
+pub fn env_for(id: &str) -> Vec<(String, String)> {
+    let settings = settings();
+    match game_override(&settings, id, "env") {
+        Some(text) => parse_env(&text).unwrap_or_default(),
+        None => extra_env(),
+    }
+}
+/// Applies per-game overrides. `overrides` holds `runner` and/or `env`; a string sets the
+/// override and `null` (or an empty runner) removes it so the global default applies again.
+pub fn save_game_overrides(id: &str, overrides: &Value) -> Result<()> {
+    let mut value = settings();
+    for key in ["runner", "env"] {
+        let Some(item) = overrides.get(key) else {
+            continue;
+        };
+        match item.as_str() {
+            Some(text) if key == "env" => {
+                parse_env(text)?;
+                value["games"][id][key] = json!(text);
+            }
+            Some(text) if !text.is_empty() => {
+                require(
+                    cfg!(windows) || crate::runtime::resolve(text).is_some(),
+                    "errors.runtime.wineNotFound",
+                )?;
+                value["games"][id][key] = json!(text);
+            }
+            _ if item.is_null() || item.as_str() == Some("") => {
+                if let Some(game) = value["games"][id].as_object_mut() {
+                    game.remove(key);
+                }
+            }
+            _ => return Err(Error::new("errors.request.invalid")),
+        }
+    }
+    if let Some(games) = value["games"].as_object_mut() {
+        games.retain(|_, v| v.as_object().is_some_and(|o| !o.is_empty()));
+        if games.is_empty() {
+            value.as_object_mut().unwrap().remove("games");
+        }
+    }
+    fs::atomic_json(&config().join("settings.json"), &value)
+}
 pub fn save_env(text: &str) -> Result<()> {
     parse_env(text)?;
     let mut value = settings();
@@ -193,7 +243,11 @@ pub fn save_settings(installation: &Installation, runner: &str) -> Result<()> {
     value["runner"] = json!(runner);
     fs::atomic_json(&config().join("settings.json"), &value)
 }
-pub fn create_prefix(path: &Path, runner: &str) -> Result<Installation> {
+pub fn create_prefix(
+    path: &Path,
+    runner: &crate::runtime::Runner,
+    game: &'static games::Game,
+) -> Result<Installation> {
     let prefix = fs::physical(path)?;
     require(
         prefix.parent().is_some()
@@ -214,7 +268,7 @@ pub fn create_prefix(path: &Path, runner: &str) -> Result<Installation> {
     let dir = fs::directory(&prefix, false)?;
     let _lock = fs::Lock::at(&dir, ".ember-bootstrap.lock")?;
     if cfg!(windows) {
-        return Installation::fresh(&prefix.join("Smilegate"));
+        return Installation::fresh_for(game, &prefix.join("Smilegate"));
     }
     if !prefix.join("system.reg").is_file() || !prefix.join("drive_c/windows").is_dir() {
         let mut command = crate::runtime::command(runner, &prefix, "wineboot.exe");
@@ -235,5 +289,5 @@ pub fn create_prefix(path: &Path, runner: &str) -> Result<Installation> {
         prefix.join("system.reg").is_file() && prefix.join("drive_c/windows").is_dir(),
         "errors.install.winePrefixIncomplete",
     )?;
-    Installation::fresh(&prefix.join("drive_c/Smilegate"))
+    Installation::fresh_for(game, &prefix.join("drive_c/Smilegate"))
 }

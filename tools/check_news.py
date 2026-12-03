@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix='ember-news-check-') as folder:
         start = time.monotonic()
         state = request('state')
         latency = time.monotonic()-start
-        assert latency < 1 and not state['connected'] and not state['game_installed']
+        assert latency < 1 and not state['connected'] and not any(g['game_installed'] for g in state['games'].values())
         feed = await_news()
         items = feed['news']['items']
         assert items, feed.get('error')

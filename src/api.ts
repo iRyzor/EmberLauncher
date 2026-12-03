@@ -22,38 +22,12 @@ export function messageOf(error: unknown, fallback: string): Message {
   if (isMessage(error)) return error;
   return { key: fallback };
 }
-export type Snapshot = {
-  remember_session?: boolean;
-  account_warning?: Message | null;
-  phase: string;
-  detail: Message;
-  image?: string | null;
-  connected: boolean;
-  reauth_required?: boolean;
+// What the engine reports for one installable game (`Snapshot.games[id]`).
+export type GameSnapshot = {
   version: number | null;
-  updates?: { published_version: number; update_available: boolean };
-  job?: {
-    kind: string;
-    running: boolean;
-    detail?: Message;
-    cancelling?: boolean;
-    progress?: {
-      phase: string;
-      downloaded_bytes: number;
-      total_bytes: number;
-      bytes_per_second: number;
-      eta_seconds?: number | null;
-      package_index?: number;
-      package_count?: number;
-      path?: string;
-    };
-    error?: Message;
-    result?: Record<string, unknown>;
-  };
+  updates?: { published_version: number; update_available: boolean } | null;
   prepared: boolean;
   resumable_download?: { published_version: number } | null;
-  game_running?: boolean;
-  game_starting?: boolean;
   recovery_needed?: boolean;
   prepared_summary?: {
     installed_version: number;
@@ -62,17 +36,66 @@ export type Snapshot = {
     download_bytes: number;
     changes: { path: string; action: string }[];
   } | null;
-  root: string;
   game_directory?: string | null;
+  game_installed: boolean;
+  fresh_destination?: boolean;
+  game_running?: boolean;
+  game_starting?: boolean;
+  launch_phase?: string | null;
+  // Closing a game never uses the shared job slot.
+  stop?: {
+    kind: string;
+    running: boolean;
+    error?: Message | null;
+    result?: { closed?: boolean; force_required?: boolean } | null;
+  } | null;
+  // Effective values, and the game's own override (null: the general default).
+  runner: string;
+  env: string;
+  runner_override?: string | null;
+  env_override?: string | null;
+};
+export type Job = {
+  kind: string;
+  // The game the job works on; null for account and prefix jobs.
+  game_id?: string | null;
+  running: boolean;
+  detail?: Message;
+  cancelling?: boolean;
+  progress?: {
+    phase: string;
+    downloaded_bytes: number;
+    total_bytes: number;
+    bytes_per_second: number;
+    eta_seconds?: number | null;
+    package_index?: number;
+    package_count?: number;
+    path?: string;
+  };
+  error?: Message;
+  result?: Record<string, unknown>;
+};
+export type Snapshot = {
+  remember_session?: boolean;
+  account_warning?: Message | null;
+  phase: string;
+  detail: Message;
+  image?: string | null;
+  connected: boolean;
+  reauth_required?: boolean;
+  // The single heavy job slot shared by every game.
+  job?: Job;
+  root: string;
   suggested_prefix?: string;
   platform?: string;
   native_game?: boolean;
   runtime_prefix?: string | null;
+  // General defaults; each game can override them.
   runner: string;
   runners?: { name: string; path: string; kind: string }[];
   env?: string;
-  game_installed: boolean;
-  fresh_destination?: boolean;
+  // Every installable catalog game by id; news-only games are absent.
+  games?: Record<string, GameSnapshot>;
   error?: Message;
 };
 async function rpc<T>(

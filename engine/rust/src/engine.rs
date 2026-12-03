@@ -1,15 +1,25 @@
 //! Desktop RPC controller. Private sessions never enter snapshots. Optional refresh credentials use the OS vault.
+//!
+//! State is split in two. The STOVE account and the Wine prefix/root are platform wide and
+//! live on `Engine`; everything that belongs to one game (installation, versions, prepared
+//! update, running process) lives in that game's `GameState`. One heavy job at a time runs
+//! globally because jobs share the disk, the network and the Wine prefix; the job carries the
+//! id of the game it works on.
 use crate::{
     auth::{self, Client, Session},
     download, fs,
+    games::Game,
     install::{self, Installation},
     launch::Launcher,
     msg, msg_with,
     processes::{self, Tracker},
-    require, runtime, text, updates, Error, Result,
+    require,
+    runtime::{self, Runner},
+    text, updates, Error, Result,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -18,9 +28,72 @@ use std::{
     time::{Duration, Instant},
 };
 pub type Shared = Arc<Mutex<Engine>>;
+/// Actions that act on one game and therefore require `payload.game_id`.
+const GAME_ACTIONS: &[&str] = &[
+    "launch",
+    "stop_game",
+    "force_stop_game",
+    "check_updates",
+    "prepare",
+    "cancel_download",
+    "apply_update",
+    "recover_update",
+    "verify",
+    "uninstall",
+    "prepare_dependencies",
+    "settings",
+];
+/// Everything that belongs to a single installable game.
+pub struct GameState {
+    pub game: &'static Game,
+    pub installation: Option<Installation>,
+    pub local: Value,
+    pub updates: Value,
+    pub prepared: Option<PathBuf>,
+    pub launcher: Option<Launcher>,
+    pub tracker: Option<Tracker>,
+    /// The running or last close request. It does not use the global job slot so a game
+    /// can always be closed, even while another game is downloading.
+    pub stop: Value,
+}
+impl GameState {
+    fn new(game: &'static Game, root: &Path) -> Self {
+        let installation = Installation::discover_for(game, root).ok();
+        let local = updates::installed(game, installation.as_ref())
+            .unwrap_or_else(|_| json!({"distribution_version":null}));
+        Self {
+            game,
+            installation,
+            local,
+            updates: Value::Null,
+            prepared: None,
+            launcher: None,
+            tracker: None,
+            stop: Value::Null,
+        }
+    }
+    fn stopping(&self) -> bool {
+        self.stop["running"] == true
+    }
+    /// Whether the game is starting, running or being closed.
+    fn active(&mut self) -> Result<bool> {
+        let running = if let Some(t) = self.tracker.as_mut() {
+            t.refresh()? || t.seen && !t.finished
+        } else {
+            false
+        };
+        Ok(running
+            || self.stopping()
+            || self.launcher.as_ref().is_some_and(|l| {
+                !matches!(
+                    l.snapshot()["phase"].as_str(),
+                    Some("idle" | "launch_closed" | "launch_error")
+                )
+            }))
+    }
+}
 pub struct Engine {
     pub root: PathBuf,
-    pub installation: Option<Installation>,
     pub runner: String,
     pub helper: PathBuf,
     pub client: Option<Client>,
@@ -33,19 +106,44 @@ pub struct Engine {
     pub account_warning: Option<Value>,
     restore_attempted: bool,
     saved_refresh_hash: Option<String>,
-    pub launcher: Option<Launcher>,
-    pub tracker: Option<Tracker>,
-    pub local: Value,
-    pub updates: Value,
+    /// Every catalog game, including news-only ones that have no installation.
+    catalog: Vec<&'static Game>,
+    /// Installable games by catalog id.
+    pub games: BTreeMap<&'static str, GameState>,
+    /// The single heavy job slot; `game_id` says which game it works on.
     pub job: Value,
-    pub prepared: Option<PathBuf>,
     pub staging: PathBuf,
     cancel: Arc<AtomicBool>,
     last_poll: Option<Instant>,
     pub closed: bool,
 }
+fn pending_path() -> PathBuf {
+    install::config().join("pending-update.json")
+}
+/// Prepared-update pointers by game id. The previous single `{root, directory}` pointer
+/// belonged to the first catalog game and is migrated on read.
+pub fn pending_pointers() -> BTreeMap<String, Value> {
+    let Ok(value) = fs::json(&pending_path()) else {
+        return BTreeMap::new();
+    };
+    if let Some(games) = value["games"].as_object() {
+        return games.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    }
+    if value["root"].is_string() && value["directory"].is_string() {
+        return BTreeMap::from([(crate::games::primary().id.clone(), value)]);
+    }
+    BTreeMap::new()
+}
+fn session_hash(session: &Option<Session>) -> Option<String> {
+    session
+        .as_ref()
+        .map(|s| fs::sha(s.0["refresh_token"].as_str().unwrap_or("").as_bytes()))
+}
 impl Engine {
     pub fn new(root: Option<PathBuf>, helper: PathBuf) -> Self {
+        Self::with_games(root, helper, crate::games::all().iter().collect())
+    }
+    pub fn with_games(root: Option<PathBuf>, helper: PathBuf, catalog: Vec<&'static Game>) -> Self {
         let settings = install::settings();
         let root = root
             .or_else(|| std::env::var_os("EMBER_GAME_ROOT").map(PathBuf::from))
@@ -57,12 +155,13 @@ impl Engine {
                 .map(String::from)
                 .unwrap_or_else(runtime::default_runner)
         });
-        let installation = Installation::discover(&root).ok();
-        let local = updates::installed(installation.as_ref())
-            .unwrap_or_else(|_| json!({"distribution_version":null}));
+        let games = catalog
+            .iter()
+            .filter(|g| g.install.is_some())
+            .map(|g| (g.id.as_str(), GameState::new(g, &root)))
+            .collect();
         let mut engine = Self {
             root,
-            installation,
             runner,
             helper,
             client: None,
@@ -75,31 +174,30 @@ impl Engine {
             account_warning: None,
             restore_attempted: false,
             saved_refresh_hash: None,
-            launcher: None,
-            tracker: None,
-            local,
-            updates: Value::Null,
+            catalog,
+            games,
             job: Value::Null,
-            prepared: None,
             staging: install::cache().join("updates"),
             cancel: Arc::new(AtomicBool::new(false)),
             last_poll: None,
             closed: false,
         };
-        if let (Some(i), Ok(pointer)) = (
-            &engine.installation,
-            fs::json(&install::config().join("pending-update.json")),
-        ) {
-            if pointer["root"].as_str() == Some(i.root.to_string_lossy().as_ref()) {
-                if let Some(path) = pointer["directory"].as_str() {
-                    let path = PathBuf::from(path);
-                    if path.starts_with(&engine.staging) && fs::physical(&path).is_ok() {
-                        if let Ok(review) = updates::summary(i.game, &path) {
-                            if review["installed_version"].as_u64()
-                                == Some(engine.local["distribution_version"].as_u64().unwrap_or(0))
-                            {
-                                engine.prepared = Some(path);
-                            }
+        let pointers = pending_pointers();
+        for (id, game) in engine.games.iter_mut() {
+            let (Some(i), Some(pointer)) = (&game.installation, pointers.get(*id)) else {
+                continue;
+            };
+            if pointer["root"].as_str() != Some(i.root.to_string_lossy().as_ref()) {
+                continue;
+            }
+            if let Some(path) = pointer["directory"].as_str() {
+                let path = PathBuf::from(path);
+                if path.starts_with(&engine.staging) && fs::physical(&path).is_ok() {
+                    if let Ok(review) = updates::summary(i.game, &path) {
+                        if review["installed_version"].as_u64()
+                            == Some(game.local["distribution_version"].as_u64().unwrap_or(0))
+                        {
+                            game.prepared = Some(path);
                         }
                     }
                 }
@@ -107,34 +205,79 @@ impl Engine {
         }
         engine
     }
+    /// Validates `payload.game_id` against the installable games.
+    fn game_key(&self, payload: &Value) -> Result<&'static str> {
+        let id = payload["game_id"].as_str().unwrap_or("");
+        if let Some((key, _)) = self.games.get_key_value(id) {
+            return Ok(key);
+        }
+        match self.catalog.iter().find(|g| g.id == id) {
+            Some(game) if game.install.is_none() => Err(Error::new("errors.install.notSupported")),
+            _ => Err(Error::new("errors.games.unknown")),
+        }
+    }
+    fn game_mut(&mut self, id: &str) -> Result<&mut GameState> {
+        self.games
+            .get_mut(id)
+            .ok_or_else(|| Error::new("errors.games.unknown"))
+    }
+    /// Any game's installation: they all share the same root, prefix and protocol profile.
+    fn any_installation(&self) -> Option<&Installation> {
+        self.games.values().find_map(|g| g.installation.as_ref())
+    }
+    /// The runner and environment a game runs with: its own override, else the defaults.
+    pub fn runner_for(&self, id: &str) -> Runner {
+        let settings = install::settings();
+        Runner::new(
+            install::game_override(&settings, id, "runner").unwrap_or_else(|| self.runner.clone()),
+            install::env_for(id),
+        )
+    }
+    /// The first installable game in catalog order (the map itself is ordered by id).
+    fn first_installable(&self) -> Option<&'static Game> {
+        self.catalog
+            .iter()
+            .copied()
+            .find(|g| self.games.contains_key(g.id.as_str()))
+    }
     fn ready_client(&mut self) -> Result<()> {
         if self.client.is_none() {
-            let i = self.installation.as_ref().ok_or_else(|| {
+            let i = self.any_installation().ok_or_else(|| {
                 Error::with(
                     "errors.install.selectInSettings",
-                    json!({"game": crate::games::primary().title}),
+                    json!({"game": self.first_installable().map(|g| g.title.as_str()).unwrap_or("")}),
                 )
             })?;
-            self.client = Some(Client::new(i)?);
+            let client = Client::new(i)?;
+            self.client = Some(client);
         }
         Ok(())
     }
     fn busy(&self) -> bool {
         self.job["running"] == true
     }
-    fn active(&mut self) -> Result<bool> {
-        let running = if let Some(t) = self.tracker.as_mut() {
-            t.refresh()? || t.seen && !t.finished
-        } else {
-            false
-        };
-        Ok(running
-            || self.launcher.as_ref().is_some_and(|l| {
-                !matches!(
-                    l.snapshot()["phase"].as_str(),
-                    Some("idle" | "launch_closed" | "launch_error")
-                )
-            }))
+    /// Whether the running job uses (and may rotate) the shared account session.
+    fn job_uses_session(&self) -> bool {
+        self.busy()
+            && matches!(
+                self.job["kind"].as_str(),
+                Some("restore_account" | "renew_session" | "check_updates" | "prepare")
+            )
+    }
+    /// A launch is blocked by a job on the same game, by one without a game (account and
+    /// prefix jobs) and by any job using the session (a launch refreshes it too).
+    fn launch_blocked(&self, id: &str) -> bool {
+        self.busy()
+            && (self.job_uses_session() || self.job["game_id"].as_str().is_none_or(|job| job == id))
+    }
+    /// Whether any game is starting, running or being closed.
+    fn any_active(&mut self) -> Result<bool> {
+        for game in self.games.values_mut() {
+            if game.active()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     fn persist_session(&mut self) {
         if self.remember_session {
@@ -177,34 +320,105 @@ impl Engine {
         self.phase = "session_expired".into();
         self.detail = msg("auth.reconnectToContinue");
     }
-    fn save_prepared(&self) -> Result<()> {
-        let pointer = install::config().join("pending-update.json");
-        if let Some(p) = &self.prepared {
-            fs::atomic_json(
-                &pointer,
-                &json!({"root":self.installation.as_ref().ok_or_else(||Error::new("errors.install.notSelected"))?.root,"directory":p}),
-            )
+    /// Writes (or removes) this game's entry of the pending-update pointer.
+    fn save_prepared(&self, id: &str) -> Result<()> {
+        let game = self
+            .games
+            .get(id)
+            .ok_or_else(|| Error::new("errors.games.unknown"))?;
+        let mut pointers = pending_pointers();
+        if let Some(p) = &game.prepared {
+            let root = &game
+                .installation
+                .as_ref()
+                .ok_or_else(|| Error::new("errors.install.notSelected"))?
+                .root;
+            pointers.insert(id.to_string(), json!({"root":root,"directory":p}));
         } else {
+            pointers.remove(id);
+        }
+        let pointer = pending_path();
+        if pointers.is_empty() {
             match std::fs::remove_file(pointer) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(e) => Err(e.into()),
             }
+        } else {
+            fs::atomic_json(&pointer, &json!({ "games": pointers }))
         }
     }
     pub fn snapshot(&mut self) -> Value {
-        let mut running = false;
-        let mut finished = false;
-        if let Some(t) = self.tracker.as_mut() {
-            running = t.refresh().unwrap_or(!t.owned.is_empty());
-            finished = t.finished;
-            if t.seen && !finished {
+        let mut closed = false;
+        let mut launch: Option<(String, Value)> = None;
+        let mut games = Map::new();
+        let settings = install::settings();
+        for (id, g) in self.games.iter_mut() {
+            let mut running = false;
+            let mut finished = false;
+            if let Some(t) = g.tracker.as_mut() {
+                running = t.refresh().unwrap_or(!t.owned.is_empty());
+                finished = t.finished;
+                if t.seen && !finished {
+                    running = true;
+                }
+            }
+            if finished && g.launcher.is_some() {
+                g.launcher.take();
+                g.tracker = None;
+                closed = true;
+            }
+            if g.stopping() {
                 running = true;
             }
+            let snapshot = g.launcher.as_ref().map(Launcher::snapshot);
+            let starting = snapshot.as_ref().is_some_and(|v| {
+                matches!(
+                    v["phase"].as_str(),
+                    Some("launch_preparing" | "launch_waiting_sdk")
+                )
+            }) && !running;
+            if let Some(l) = snapshot.as_ref().filter(|l| l["phase"] != "idle") {
+                if launch.is_none() {
+                    launch = Some((text(l, "phase"), l["detail"].clone()));
+                }
+            }
+            let review = g.prepared.as_ref().and_then(|p| {
+                g.installation
+                    .as_ref()
+                    .and_then(|i| updates::summary(i.game, p).ok())
+            });
+            if review.is_none() && g.prepared.is_some() {
+                g.prepared = None;
+            }
+            let i = g.installation.as_ref();
+            let game_installed = i.is_some_and(|i| i.executable().is_ok_and(|p| p.is_file()));
+            let runner_override = install::game_override(&settings, id, "runner");
+            let env_override = install::game_override(&settings, id, "env");
+            games.insert(
+                id.to_string(),
+                json!({
+                    "version":g.local["distribution_version"],
+                    "updates":g.updates,
+                    "prepared":g.prepared.is_some(),
+                    "resumable_download":download::pending(i,&self.staging),
+                    "prepared_summary":review,
+                    "recovery_needed":updates::recovery(i),
+                    "game_directory":i.map(Installation::game_dir),
+                    "game_installed":game_installed,
+                    "fresh_destination":i.is_some_and(|i|!i.game_dir().exists()),
+                    "game_running":running,
+                    "game_starting":starting,
+                    "launch_phase":snapshot.as_ref().map(|l|l["phase"].clone()),
+                    "stop":g.stop,
+                    "runner":runner_override.clone().unwrap_or_else(||self.runner.clone()),
+                    "env":env_override.clone().unwrap_or_else(||settings["env"].as_str().unwrap_or("").to_string()),
+                    "runner_override":runner_override,
+                    "env_override":env_override,
+                }),
+            );
         }
-        if finished && self.launcher.is_some() {
-            self.launcher.take();
-            self.tracker = None;
+        if closed {
             self.phase = if self.session.is_some() {
                 "ready"
             } else {
@@ -213,41 +427,7 @@ impl Engine {
             .into();
             self.detail = msg("state.gameClosed");
         }
-        if self.busy()
-            && matches!(
-                self.job["kind"].as_str(),
-                Some("stop_game" | "force_stop_game")
-            )
-        {
-            running = true;
-        }
-        let launch = self.launcher.as_ref().map(Launcher::snapshot);
-        let starting = launch.as_ref().is_some_and(|v| {
-            matches!(
-                v["phase"].as_str(),
-                Some("launch_preparing" | "launch_waiting_sdk")
-            )
-        }) && !running;
-        let review = self.prepared.as_ref().and_then(|p| {
-            self.installation
-                .as_ref()
-                .and_then(|i| updates::summary(i.game, p).ok())
-        });
-        if review.is_none() && self.prepared.is_some() {
-            self.prepared = None;
-        }
-        let i = self.installation.as_ref();
-        let game_installed = i.is_some_and(|i| i.executable().is_ok_and(|p| p.is_file()));
-        let phase = launch
-            .as_ref()
-            .filter(|l| l["phase"] != "idle")
-            .map(|l| text(l, "phase"))
-            .unwrap_or_else(|| self.phase.clone());
-        let detail = launch
-            .as_ref()
-            .filter(|l| l["phase"] != "idle")
-            .map(|l| l["detail"].clone())
-            .unwrap_or_else(|| self.detail.clone());
+        let (phase, detail) = launch.unwrap_or_else(|| (self.phase.clone(), self.detail.clone()));
         let default = install::default_root();
         let suggested = if cfg!(windows) {
             default.parent()
@@ -255,30 +435,87 @@ impl Engine {
             default.parent().and_then(Path::parent)
         };
         let region = crate::region::Region::load();
-        json!({"remember_session":self.remember_session,"account_warning":self.account_warning,"country":region.country,"system_language":region.language,"phase":phase,"detail":detail,"image":self.image,"connected":self.session.is_some(),"reauth_required":self.reauth,"version":self.local["distribution_version"],"updates":self.updates,"job":self.job,"prepared":self.prepared.is_some(),"resumable_download":download::pending(i,&self.staging),"prepared_summary":review,"recovery_needed":updates::recovery(i),"root":self.root,"suggested_prefix":suggested,"platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},"native_game":cfg!(windows),"runtime_prefix":i.map(|i|&i.prefix),"game_directory":i.map(Installation::game_dir),"runner":self.runner,"runners":if cfg!(windows){vec![]}else{runtime::runners_cached().into_iter().map(|(n,p,k)|json!({"name":n,"path":p,"kind":k})).collect()},"env":install::settings()["env"].as_str().unwrap_or(""),"game_installed":game_installed,"fresh_destination":i.is_some_and(|i|!i.game_dir().exists()),"game_running":running,"game_starting":starting})
+        let prefix = self.any_installation().map(|i| i.prefix.clone());
+        json!({"remember_session":self.remember_session,"account_warning":self.account_warning,"country":region.country,"system_language":region.language,"phase":phase,"detail":detail,"image":self.image,"connected":self.session.is_some(),"reauth_required":self.reauth,"job":self.job,"root":self.root,"suggested_prefix":suggested,"platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},"native_game":cfg!(windows),"runtime_prefix":prefix,"runner":self.runner,"runners":if cfg!(windows){vec![]}else{runtime::runners_cached().into_iter().map(|(n,p,k)|json!({"name":n,"path":p,"kind":k})).collect()},"env":settings["env"].as_str().unwrap_or(""),"games":games})
     }
-    fn select(&mut self, i: Installation, runner: String) -> Result<()> {
-        let local = updates::installed(Some(&i))?;
-        install::save_settings(&i, &runner)?;
-        self.root = i.root.clone();
-        self.installation = Some(i);
+    /// Points every game at a new root. The STOVE account is platform wide, so the session
+    /// is kept; only the protocol client (which belongs to the root's profile) is rebuilt.
+    fn select_root(&mut self, root: &Path, runner: String) -> Result<()> {
+        let mut staged = Vec::new();
+        for (id, g) in &self.games {
+            let i = Installation::discover_for(g.game, root).ok();
+            let local = updates::installed(g.game, i.as_ref())
+                .unwrap_or(json!({"distribution_version":null}));
+            staged.push((*id, i, local));
+        }
+        let any = staged
+            .iter()
+            .find_map(|(_, i, _)| i.as_ref())
+            .ok_or_else(|| Error::new("errors.install.mustBeInWinePrefix"))?;
+        install::save_settings(any, &runner)?;
+        self.root = any.root.clone();
         self.runner = runner;
-        self.local = local;
-        self.prepared = None;
-        self.save_prepared()?;
-        self.updates = Value::Null;
+        let installed = staged
+            .iter()
+            .any(|(_, _, local)| !local["distribution_version"].is_null());
+        for (id, i, local) in staged {
+            let g = self.game_mut(id)?;
+            g.installation = i;
+            g.local = local;
+            g.prepared = None;
+            g.updates = Value::Null;
+            let _ = self.save_prepared(id);
+        }
         self.client = None;
-        self.session = None;
-        self.reauth = false;
         self.image = None;
         self.job = Value::Null;
-        self.phase = "signed_out".into();
-        self.detail = msg(if self.local["distribution_version"].is_null() {
-            "state.destinationSelected"
+        self.phase = if self.session.is_some() {
+            "ready"
         } else {
+            "signed_out"
+        }
+        .into();
+        self.detail = msg(if installed {
             "state.installationSelected"
+        } else {
+            "state.destinationSelected"
         });
         Ok(())
+    }
+    /// A fresh destination for `game`, or for any game when none is named.
+    fn fresh_installation(&self, root: &Path, game: Option<&'static Game>) -> Result<Installation> {
+        let candidates: Vec<&'static Game> = match game {
+            Some(g) => vec![g],
+            None => self.games.values().map(|g| g.game).collect(),
+        };
+        let mut first = None;
+        for game in candidates {
+            match Installation::fresh_for(game, root) {
+                Ok(i) => return Ok(i),
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        Err(first.unwrap_or_else(|| Error::new("errors.install.notSupported")))
+    }
+    /// An existing installation at `root`: the selected game's, else any other game's.
+    fn existing_installation(&self, root: &Path, first: &str) -> Result<Installation> {
+        let mut error = None;
+        let order = self
+            .games
+            .iter()
+            .filter(|(id, _)| **id == first)
+            .chain(self.games.iter().filter(|(id, _)| **id != first));
+        for (_, g) in order {
+            match Installation::discover_for(g.game, root).and_then(|i| i.executable().map(|_| i)) {
+                Ok(i) => return Ok(i),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        Err(error.unwrap_or_else(|| Error::new("errors.install.notSupported")))
     }
     pub fn dispatch(shared: &Shared, action: &str, payload: &Value) -> Value {
         if action == "restore_account" {
@@ -312,10 +549,14 @@ impl Engine {
         }
     }
     fn action(&mut self, shared: &Shared, action: &str, payload: &Value) -> Result<()> {
+        if GAME_ACTIONS.contains(&action) {
+            let id = self.game_key(payload)?;
+            return self.game_action(shared, action, id, payload);
+        }
         match action {
             "account_settings" => {
                 require(
-                    !self.busy() && !self.active()?,
+                    !self.busy() && !self.any_active()?,
                     "errors.engine.waitForOperation",
                 )?;
                 if let Some(enabled) = payload["remember_session"].as_bool() {
@@ -335,7 +576,7 @@ impl Engine {
                     return Ok(());
                 }
                 require(
-                    !self.busy() && !self.active()? && self.image.is_none(),
+                    !self.busy() && !self.any_active()? && self.image.is_none(),
                     "errors.engine.waitForOperation",
                 )?;
                 self.ready_client()?;
@@ -344,7 +585,7 @@ impl Engine {
                 return self.action(shared, "restore_account", payload);
             }
             "login" => {
-                require(!self.active()?, "errors.session.closeGameBeforeSwitch")?;
+                require(!self.any_active()?, "errors.session.closeGameBeforeSwitch")?;
                 require(!self.busy(), "errors.engine.waitForOperation")?;
                 self.ready_client()?;
                 self.session = None;
@@ -380,7 +621,10 @@ impl Engine {
                 }
             }
             "logout" => {
-                require(!self.active()?, "errors.session.closeGameBeforeDisconnect")?;
+                require(
+                    !self.any_active()?,
+                    "errors.session.closeGameBeforeDisconnect",
+                )?;
                 require(!self.busy(), "errors.engine.waitForOperation")?;
                 let had_remembered = self.remember_session;
                 self.set_remember(false)?;
@@ -394,18 +638,82 @@ impl Engine {
                 self.phase = "signed_out".into();
                 self.detail = msg("state.sessionDisconnected");
             }
+            "new_installation" => {
+                let game = self.optional_game(payload)?;
+                let root = text(payload, "root");
+                let runner = text(payload, "runner");
+                self.check_root_change(&root, &runner, payload)?;
+                let i = self.fresh_installation(Path::new(&root), game)?;
+                match self.any_installation() {
+                    Some(old) => auth::transfer(old, &i)?,
+                    None => {
+                        auth::profile(&i)?;
+                    }
+                }
+                self.select_root(&i.root, runner)?;
+                if let Some(env) = payload["env"].as_str() {
+                    install::save_env(env)?;
+                }
+            }
+            "restore_account" | "renew_session" | "bootstrap" => {
+                let game = self.optional_game(payload)?;
+                self.start_job(shared, action, game, payload)?;
+            }
+            _ => return Err(Error::new("errors.engine.operationUnavailable")),
+        }
+        Ok(())
+    }
+    /// `payload.game_id` when present (it must be valid), for root-level actions.
+    fn optional_game(&self, payload: &Value) -> Result<Option<&'static Game>> {
+        if payload.get("game_id").is_none_or(Value::is_null) {
+            return Ok(None);
+        }
+        let id = self.game_key(payload)?;
+        Ok(self.games.get(id).map(|g| g.game))
+    }
+    /// Shared checks before pointing the engine at another root.
+    fn check_root_change(&mut self, root: &str, runner: &str, payload: &Value) -> Result<()> {
+        require(
+            !root.is_empty() && !runner.is_empty(),
+            "errors.install.specifyFolderAndWine",
+        )?;
+        require(
+            !self.busy() && !self.any_active()?,
+            "errors.install.closeGameBeforeChangeInstall",
+        )?;
+        require(
+            cfg!(windows) || runtime::resolve(runner).is_some(),
+            "errors.runtime.wineNotFound",
+        )?;
+        if let Some(env) = payload["env"].as_str() {
+            install::parse_env(env)?;
+        }
+        Ok(())
+    }
+    fn game_action(
+        &mut self,
+        shared: &Shared,
+        action: &str,
+        id: &'static str,
+        payload: &Value,
+    ) -> Result<()> {
+        match action {
             "launch" => {
                 require(self.session.is_some(), "auth.connectToPlay")?;
-                require(!self.busy(), "errors.engine.waitForOperation")?;
-                require(!self.active()?, "errors.launch.alreadyRunning")?;
+                require(!self.launch_blocked(id), "errors.engine.waitForOperation")?;
+                require(
+                    !self.game_mut(id)?.active()?,
+                    "errors.launch.alreadyRunning",
+                )?;
                 let i = self
+                    .game_mut(id)?
                     .installation
-                    .as_ref()
-                    .ok_or_else(|| Error::new("errors.install.select"))?
-                    .clone();
+                    .clone()
+                    .ok_or_else(|| Error::new("errors.install.select"))?;
                 processes::idle(&i)?;
-                self.launcher.take();
-                runtime::require_runtime(&i, &self.runner, &self.helper)?;
+                self.game_mut(id)?.launcher.take();
+                let runner = self.runner_for(id);
+                runtime::require_runtime(&i, &runner, &self.helper)?;
                 self.ready_client()?;
                 let result = self
                     .client
@@ -417,272 +725,352 @@ impl Engine {
                 }
                 let tokens = result?;
                 let gds = self.client.as_ref().unwrap().region.gds()?;
-                self.tracker = Some(Tracker::new(i.clone())?);
-                self.launcher = Some(Launcher::start(
-                    i,
-                    self.runner.clone(),
-                    self.helper.clone(),
-                    tokens,
-                    gds,
-                )?);
+                let tracker = Tracker::new(i.clone())?;
+                self.game_mut(id)?.tracker = Some(tracker);
+                let launcher = Launcher::start(i, runner, self.helper.clone(), tokens, gds)?;
+                self.game_mut(id)?.launcher = Some(launcher);
+            }
+            "stop_game" | "force_stop_game" => {
+                self.start_stop(shared, id, action == "force_stop_game")?
             }
             "cancel_download" => {
                 require(
-                    self.busy() && self.job["kind"] == "prepare",
+                    self.busy()
+                        && self.job["kind"] == "prepare"
+                        && self.job["game_id"].as_str() == Some(id),
                     "errors.updates.noDownloadInProgress",
                 )?;
                 self.cancel.store(true, Ordering::Relaxed);
                 self.job["cancelling"] = json!(true);
             }
-            "settings" | "new_installation" => {
-                let root = text(payload, "root");
-                let runner = text(payload, "runner");
-                require(
-                    !root.is_empty() && !runner.is_empty(),
-                    "errors.install.specifyFolderAndWine",
-                )?;
-                require(
-                    self.session.is_none() && !self.busy() && !self.active()?,
-                    "errors.install.disconnectBeforeChangeInstall",
-                )?;
-                require(
-                    cfg!(windows) || runtime::resolve(&runner).is_some(),
-                    "errors.runtime.wineNotFound",
-                )?;
-                if let Some(env) = payload["env"].as_str() {
-                    install::parse_env(env)?;
-                }
-                let i = if action == "new_installation" {
-                    let i = Installation::fresh(Path::new(&root))?;
-                    if let Some(old) = &self.installation {
-                        auth::transfer(old, &i)?;
-                    } else {
-                        auth::profile(&i)?;
+            "settings" => {
+                let overrides = payload.get("overrides").filter(|v| v.is_object());
+                if let Some(overrides) = overrides {
+                    require(
+                        !self.busy() && !self.game_mut(id)?.active()?,
+                        "errors.engine.waitForOperation",
+                    )?;
+                    if let Some(env) = overrides["env"].as_str() {
+                        install::parse_env(env)?;
                     }
-                    i
-                } else {
-                    let i = Installation::discover(Path::new(&root))?;
-                    i.executable()?;
-                    i
-                };
-                self.select(i, runner)?;
-                if let Some(env) = payload["env"].as_str() {
-                    install::save_env(env)?;
+                    install::save_game_overrides(id, overrides)?;
+                }
+                if overrides.is_none() || payload.get("root").is_some() {
+                    let root = text(payload, "root");
+                    let runner = text(payload, "runner");
+                    self.check_root_change(&root, &runner, payload)?;
+                    let i = self.existing_installation(Path::new(&root), id)?;
+                    if self.session.is_some() {
+                        // The session was minted under the current profile; the new root
+                        // must carry the same one.
+                        if let Some(old) = self.any_installation() {
+                            auth::transfer(old, &i)?;
+                        }
+                    }
+                    self.select_root(&i.root, runner)?;
+                    if let Some(env) = payload["env"].as_str() {
+                        install::save_env(env)?;
+                    }
                 }
             }
-            "restore_account"
-            | "renew_session"
-            | "check_updates"
-            | "prepare"
-            | "apply_update"
-            | "recover_update"
-            | "verify"
-            | "prepare_dependencies"
-            | "bootstrap"
-            | "uninstall"
-            | "stop_game"
-            | "force_stop_game" => {
-                require(!self.busy(), "errors.engine.operationInProgress")?;
-                if action == "restore_account" {
-                    require(
-                        self.restore_attempted
-                            && self.remember_session
-                            && self.session.is_none()
-                            && self.image.is_none(),
-                        "errors.engine.operationUnavailable",
-                    )?;
+            _ => self.start_job(shared, action, Some(self.games[id].game), payload)?,
+        }
+        Ok(())
+    }
+    /// Closes a game on its own thread; it never uses the global job slot.
+    fn start_stop(&mut self, shared: &Shared, id: &'static str, force: bool) -> Result<()> {
+        let kind = if force {
+            "force_stop_game"
+        } else {
+            "stop_game"
+        };
+        let g = self.game_mut(id)?;
+        require(!g.stopping(), "errors.engine.operationInProgress")?;
+        require(
+            g.launcher.is_some() && g.tracker.is_some(),
+            "errors.launch.noEmberGame",
+        )?;
+        let mut tracker = g.tracker.take().unwrap();
+        let mut launcher = g.launcher.take();
+        g.stop = json!({"kind":kind,"running":true,"error":null,"result":null});
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !tracker.refresh()? {
+                    if let Some(l) = launcher.as_mut() {
+                        l.close();
+                    }
                 }
-                if matches!(action, "renew_session" | "check_updates" | "prepare") {
-                    require(self.session.is_some(), "auth.connectToContinue")?;
-                    self.ready_client()?;
+                tracker.stop(force)
+            }))
+            .unwrap_or_else(|_| Err(Error::new("errors.engine.operationFailedCheckRecovery")));
+            if let Ok(mut e) = shared.lock() {
+                let closed = outcome.as_ref().is_ok_and(|v| v["closed"] == true);
+                let shutting_down = e.closed;
+                let session = e.session.is_some();
+                if let Some(g) = e.games.get_mut(id) {
+                    if !closed {
+                        g.tracker = Some(tracker);
+                        g.launcher = launcher;
+                    }
+                    g.stop["running"] = json!(false);
+                    if shutting_down {
+                        return;
+                    }
+                    match outcome {
+                        Ok(result) => g.stop["result"] = result,
+                        Err(error) => g.stop["error"] = error.message(),
+                    }
                 }
-                if matches!(
-                    action,
-                    "apply_update" | "recover_update" | "prepare_dependencies" | "uninstall"
-                ) {
-                    require(!self.active()?, "errors.processes.closeGameBeforeModify")?;
+                if closed && !shutting_down {
+                    e.phase = if session { "ready" } else { "signed_out" }.into();
+                    e.detail = msg("state.gameClosed");
                 }
-                if action == "apply_update" {
-                    require(self.prepared.is_some(), "errors.updates.prepareFilesFirst")?;
+            }
+        });
+        Ok(())
+    }
+    /// Checks and starts the one heavy background job. `game` is the game it works on.
+    fn start_job(
+        &mut self,
+        shared: &Shared,
+        action: &str,
+        game: Option<&'static Game>,
+        payload: &Value,
+    ) -> Result<()> {
+        // Account and prefix jobs are global: they never carry a game in the job slot.
+        let global = matches!(action, "bootstrap" | "renew_session" | "restore_account");
+        let id = game.filter(|_| !global).map(|g| g.id.as_str());
+        require(!self.busy(), "errors.engine.operationInProgress")?;
+        if action == "restore_account" {
+            require(
+                self.restore_attempted
+                    && self.remember_session
+                    && self.session.is_none()
+                    && self.image.is_none(),
+                "errors.engine.operationUnavailable",
+            )?;
+        }
+        if matches!(action, "renew_session" | "check_updates" | "prepare") {
+            require(self.session.is_some(), "auth.connectToContinue")?;
+            self.ready_client()?;
+        }
+        if let Some(id) =
+            id.filter(|_| matches!(action, "apply_update" | "recover_update" | "uninstall"))
+        {
+            require(
+                !self.game_mut(id)?.active()?,
+                "errors.processes.closeGameBeforeModify",
+            )?;
+        }
+        if action == "prepare_dependencies" {
+            // Installers run in the Wine prefix shared by every game.
+            require(
+                !self.any_active()?,
+                "errors.processes.closeGameBeforeModify",
+            )?;
+        }
+        if action == "apply_update" {
+            require(
+                self.game_mut(id.unwrap_or(""))?.prepared.is_some(),
+                "errors.updates.prepareFilesFirst",
+            )?;
+        }
+        let mut bootstrap_game = None;
+        let mut profile_source = None;
+        if action == "bootstrap" {
+            require(!self.any_active()?, "errors.install.closeGameForNewPrefix")?;
+            require(
+                !text(payload, "prefix").is_empty() && !text(payload, "runner").is_empty(),
+                "errors.install.specifyPrefixAndWine",
+            )?;
+            require(
+                cfg!(windows) || runtime::resolve(&text(payload, "runner")).is_some(),
+                "errors.runtime.wineNotFound",
+            )?;
+            bootstrap_game = Some(
+                game.or_else(|| self.first_installable())
+                    .ok_or_else(|| Error::new("errors.install.notSupported"))?,
+            );
+            if self.session.is_some() {
+                // A connected account keeps its identity under the new root.
+                profile_source = self.any_installation().cloned();
+            }
+            self.image = None;
+        }
+        if action == "uninstall" {
+            let id = id.unwrap_or("");
+            require(payload["confirmed"] == true, "errors.uninstall.confirmPath")?;
+            require(self.session.is_none(), "errors.uninstall.disconnectFirst")?;
+            let g = self.game_mut(id)?;
+            require(
+                g.prepared.is_none() && !updates::recovery(g.installation.as_ref()),
+                "errors.uninstall.finishPendingUpdate",
+            )?;
+            g.launcher.take();
+            self.image = None;
+        }
+        if action == "prepare" {
+            let id = id.unwrap_or("");
+            self.game_mut(id)?.prepared = None;
+            self.save_prepared(id)?;
+        }
+        self.cancel.store(false, Ordering::Relaxed);
+        let (installation, local, prepared) = match id.and_then(|id| self.games.get(id)) {
+            Some(g) => (g.installation.clone(), g.local.clone(), g.prepared.clone()),
+            None => (None, Value::Null, None),
+        };
+        let runner = match bootstrap_game {
+            Some(game) => Runner::new(text(payload, "runner"), install::env_for(&game.id)),
+            None => match id {
+                Some(id) => self.runner_for(id),
+                None => Runner::new(self.runner.clone(), install::extra_env()),
+            },
+        };
+        let context = Worker {
+            game_id: id.and_then(|id| self.games.get_key_value(id).map(|(k, _)| *k)),
+            bootstrap_game,
+            profile_source,
+            installation,
+            runner,
+            helper: self.helper.clone(),
+            staging: self.staging.clone(),
+            prepared,
+            local,
+            client: self.client.as_ref().map(Client::requests_clone),
+            session: self.session.clone(),
+            session_start: session_hash(&self.session),
+            cancel: self.cancel.clone(),
+            new_installation: None,
+            new_runner: None,
+            new_updates: None,
+            new_prepared: None,
+        };
+        self.job = json!({"kind":action,"game_id":id,"running":true,"error":null,"result":null});
+        let action = action.to_owned();
+        let payload = payload.clone();
+        let shared = shared.clone();
+        std::thread::spawn(move || {
+            let mut worker = context;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker.run(&shared, &action, &payload)
+            }))
+            .unwrap_or_else(|_| Err(Error::new("errors.engine.operationFailedCheckRecovery")));
+            if let Ok(mut e) = shared.lock() {
+                let uses_session = matches!(
+                    action.as_str(),
+                    "restore_account" | "renew_session" | "check_updates" | "prepare"
+                );
+                // Whether the session is still the one this job started with.
+                let session_unchanged = !uses_session
+                    || e.session.is_none()
+                    || session_hash(&e.session) == worker.session_start;
+                if e.closed {
+                    // Closing the window must not discard an already rotated refresh token.
+                    if uses_session {
+                        if outcome.as_ref().is_err_and(|error| error.expired) {
+                            e.expire();
+                        } else {
+                            e.session = worker.session.take();
+                            e.persist_session();
+                            e.session = None;
+                        }
+                    }
+                    e.job["running"] = json!(false);
+                    return;
                 }
-                if action == "bootstrap" {
-                    require(
-                        self.session.is_none() && !self.active()?,
-                        "errors.install.closeGameForNewPrefix",
-                    )?;
-                    require(
-                        !text(payload, "prefix").is_empty() && !text(payload, "runner").is_empty(),
-                        "errors.install.specifyPrefixAndWine",
-                    )?;
-                    require(
-                        cfg!(windows) || runtime::resolve(&text(payload, "runner")).is_some(),
-                        "errors.runtime.wineNotFound",
-                    )?;
-                    self.image = None;
+                if uses_session {
+                    // Another game may have launched meanwhile and rotated the credential;
+                    // the newer session wins.
+                    let theirs = worker.session.take();
+                    if session_hash(&e.session) == worker.session_start {
+                        e.session = theirs;
+                    }
+                    if !outcome.as_ref().is_err_and(|error| error.expired) {
+                        e.persist_session();
+                    }
+                    if action == "restore_account" && e.session.is_some() {
+                        e.phase = "ready".into();
+                        e.detail = msg("state.accountConnected");
+                        e.reauth = false;
+                    }
                 }
-                if action == "uninstall" {
-                    require(payload["confirmed"] == true, "errors.uninstall.confirmPath")?;
-                    require(self.session.is_none(), "errors.uninstall.disconnectFirst")?;
-                    require(
-                        self.prepared.is_none() && !updates::recovery(self.installation.as_ref()),
-                        "errors.uninstall.finishPendingUpdate",
-                    )?;
-                    self.image = None;
-                    self.launcher.take();
-                }
-                if action == "prepare" {
-                    self.prepared = None;
-                    self.save_prepared()?;
-                }
-                self.cancel.store(false, Ordering::Relaxed);
-                let tracker = if matches!(action, "stop_game" | "force_stop_game") {
-                    require(
-                        self.launcher.is_some() && self.tracker.is_some(),
-                        "errors.launch.noEmberGame",
-                    )?;
-                    self.tracker.take()
-                } else {
-                    None
-                };
-                let launcher = if matches!(action, "stop_game" | "force_stop_game") {
-                    self.launcher.take()
-                } else {
-                    None
-                };
-                let context = Worker {
-                    installation: self.installation.clone(),
-                    runner: self.runner.clone(),
-                    helper: self.helper.clone(),
-                    staging: self.staging.clone(),
-                    prepared: self.prepared.clone(),
-                    local: self.local.clone(),
-                    client: self.client.as_ref().map(Client::requests_clone),
-                    session: self.session.clone(),
-                    tracker,
-                    launcher,
-                    cancel: self.cancel.clone(),
-                    new_installation: None,
-                    new_runner: None,
-                    new_updates: None,
-                    new_prepared: None,
-                };
-                self.job = json!({"kind":action,"running":true,"error":null,"result":null});
-                let action = action.to_owned();
-                let payload = payload.clone();
-                let shared = shared.clone();
-                std::thread::spawn(move || {
-                    let mut worker = context;
-                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        worker.run(&shared, &action, &payload)
-                    }))
-                    .unwrap_or_else(|_| {
-                        Err(Error::new("errors.engine.operationFailedCheckRecovery"))
-                    });
-                    if let Ok(mut e) = shared.lock() {
-                        if e.closed {
-                            // Closing the window must not discard an already rotated refresh token.
-                            if matches!(
-                                action.as_str(),
-                                "restore_account" | "renew_session" | "check_updates" | "prepare"
-                            ) {
-                                if outcome.as_ref().is_err_and(|error| error.expired) {
-                                    e.expire();
-                                } else {
-                                    e.session = worker.session.take();
-                                    e.persist_session();
-                                    e.session = None;
-                                }
+                if let Some(id) = worker.game_id {
+                    if let Some(v) = worker.new_updates.take() {
+                        if let Some(g) = e.games.get_mut(id) {
+                            g.updates = v;
+                        }
+                    }
+                    if let Some(p) = worker.new_prepared.take() {
+                        if let Some(g) = e.games.get_mut(id) {
+                            g.prepared = Some(p);
+                        }
+                        if e.save_prepared(id).is_err() {
+                            if let Some(g) = e.games.get_mut(id) {
+                                g.prepared = None;
                             }
-                            e.job["running"] = json!(false);
+                        }
+                    }
+                }
+                if let Some(i) = worker.new_installation.take() {
+                    match e.any_active() {
+                        Ok(false) => {}
+                        other => {
+                            let error = other.err().unwrap_or_else(|| {
+                                Error::new("errors.install.closeGameBeforeChangeInstall")
+                            });
+                            e.job = json!({"kind":action,"game_id":worker.game_id,"running":false,"error":error.message(),"result":null});
                             return;
                         }
-                        if matches!(
+                    }
+                    let runner = worker.new_runner.take().unwrap_or_else(|| e.runner.clone());
+                    if let Err(error) = e.select_root(&i.root, runner) {
+                        e.job = json!({"kind":action,"game_id":worker.game_id,"running":false,"error":error.message(),"result":null});
+                        return;
+                    }
+                }
+                if let (Some(id), true) = (
+                    worker.game_id,
+                    outcome.is_ok()
+                        && matches!(
                             action.as_str(),
-                            "restore_account" | "renew_session" | "check_updates" | "prepare"
-                        ) {
-                            e.session = worker.session.take();
-                            if !outcome.as_ref().is_err_and(|error| error.expired) {
-                                e.persist_session();
-                            }
-                            if action == "restore_account" && e.session.is_some() {
-                                e.phase = "ready".into();
-                                e.detail = msg("state.accountConnected");
-                                e.reauth = false;
-                            }
-                        }
-                        if let Some(v) = worker.new_updates.take() {
-                            e.updates = v;
-                        }
-                        if let Some(p) = worker.new_prepared.take() {
-                            e.prepared = Some(p);
-                            if e.save_prepared().is_err() {
-                                e.prepared = None;
-                            }
-                        }
-                        if let Some(i) = worker.new_installation.take() {
-                            let runner =
-                                worker.new_runner.take().unwrap_or_else(|| e.runner.clone());
-                            if let Err(error) = e.select(i, runner) {
-                                e.job = json!({"kind":action,"running":false,"error":error.message(),"result":null});
-                                return;
-                            }
-                        }
-                        if matches!(action.as_str(), "stop_game" | "force_stop_game") {
-                            e.tracker = worker.tracker.take();
-                            e.launcher = worker.launcher.take();
-                        }
-                        if outcome.as_ref().is_ok_and(|v| v["closed"] == true) {
-                            e.launcher.take();
-                            e.tracker = None;
-                            e.phase = if e.session.is_some() {
-                                "ready"
-                            } else {
-                                "signed_out"
-                            }
-                            .into();
-                            e.detail = msg("state.gameClosed");
-                        }
-                        if outcome.is_ok()
-                            && matches!(
-                                action.as_str(),
-                                "apply_update" | "recover_update" | "uninstall"
-                            )
-                        {
-                            e.local = updates::installed(e.installation.as_ref())
-                                .unwrap_or(json!({"distribution_version":null}));
-                            e.prepared = None;
-                            let _ = e.save_prepared();
-                            if action == "uninstall" {
-                                e.updates = Value::Null;
-                                e.phase = "signed_out".into();
-                                e.detail = msg("uninstall.result.trashed");
-                            } else if e.updates.is_object() {
-                                e.updates["distribution_version"] =
-                                    e.local["distribution_version"].clone();
-                                e.updates["update_available"] = json!(
-                                    e.updates["published_version"].as_u64()
-                                        > e.local["distribution_version"].as_u64()
-                                );
-                            }
-                        }
-                        e.job["running"] = json!(false);
-                        match outcome {
-                            Ok(result) => e.job["result"] = result,
-                            Err(error) if error.cancelled => {
-                                e.job["result"] = json!({"cancelled":true})
-                            }
-                            Err(error) => {
-                                if error.expired {
-                                    e.expire();
-                                }
-                                e.job["error"] = error.message();
-                            }
+                            "apply_update" | "recover_update" | "uninstall"
+                        ),
+                ) {
+                    if let Some(g) = e.games.get_mut(id) {
+                        g.local = updates::installed(g.game, g.installation.as_ref())
+                            .unwrap_or(json!({"distribution_version":null}));
+                        g.prepared = None;
+                        if action == "uninstall" {
+                            g.updates = Value::Null;
+                        } else if g.updates.is_object() {
+                            g.updates["distribution_version"] =
+                                g.local["distribution_version"].clone();
+                            g.updates["update_available"] = json!(
+                                g.updates["published_version"].as_u64()
+                                    > g.local["distribution_version"].as_u64()
+                            );
                         }
                     }
-                });
+                    let _ = e.save_prepared(id);
+                    if action == "uninstall" {
+                        e.phase = "signed_out".into();
+                        e.detail = msg("uninstall.result.trashed");
+                    }
+                }
+                e.job["running"] = json!(false);
+                match outcome {
+                    Ok(result) => e.job["result"] = result,
+                    Err(error) if error.cancelled => e.job["result"] = json!({"cancelled":true}),
+                    Err(error) => {
+                        if error.expired && session_unchanged {
+                            e.expire();
+                        }
+                        e.job["error"] = error.message();
+                    }
+                }
             }
-            _ => return Err(Error::new("errors.engine.operationUnavailable")),
-        }
+        });
         Ok(())
     }
     pub fn authentication_pending(&self) -> bool {
@@ -696,23 +1084,28 @@ impl Engine {
     pub fn close(&mut self) {
         self.closed = true;
         self.cancel.store(true, Ordering::Relaxed);
-        self.launcher.take();
+        for game in self.games.values_mut() {
+            game.launcher.take();
+        }
         self.session = None;
         self.client = None;
         self.image = None;
     }
 }
 struct Worker {
+    game_id: Option<&'static str>,
+    bootstrap_game: Option<&'static Game>,
+    /// Installation whose protocol profile a bootstrapped prefix inherits (connected account).
+    profile_source: Option<Installation>,
     installation: Option<Installation>,
-    runner: String,
+    runner: Runner,
     helper: PathBuf,
     staging: PathBuf,
     prepared: Option<PathBuf>,
     local: Value,
     client: Option<Client>,
     session: Option<Session>,
-    tracker: Option<Tracker>,
-    launcher: Option<Launcher>,
+    session_start: Option<String>,
     cancel: Arc<AtomicBool>,
     new_installation: Option<Installation>,
     new_runner: Option<String>,
@@ -722,15 +1115,22 @@ struct Worker {
 impl Worker {
     fn run(&mut self, shared: &Shared, action: &str, payload: &Value) -> Result<Value> {
         if action == "bootstrap" {
-            let runner = text(payload, "runner");
+            let game = self
+                .bootstrap_game
+                .ok_or_else(|| Error::new("errors.install.notSupported"))?;
             let installation =
-                install::create_prefix(Path::new(&text(payload, "prefix")), &runner)?;
-            runtime::prepare(&installation, &runner, &self.helper, |v| {
+                install::create_prefix(Path::new(&text(payload, "prefix")), &self.runner, game)?;
+            runtime::prepare(&installation, &self.runner, &self.helper, |v| {
                 progress(shared, v)
             })?;
-            auth::profile(&installation)?;
+            match &self.profile_source {
+                Some(source) => auth::transfer(source, &installation)?,
+                None => {
+                    auth::profile(&installation)?;
+                }
+            }
+            self.new_runner = Some(self.runner.path.clone());
             self.new_installation = Some(installation);
-            self.new_runner = Some(runner);
             return Ok(json!({"prefix_created":true}));
         }
         if action == "restore_account" {
@@ -754,23 +1154,6 @@ impl Worker {
                     .refresh(session)?,
             );
             return Ok(json!({"session_renewed":true}));
-        }
-        if matches!(action, "stop_game" | "force_stop_game") {
-            let tracker = self
-                .tracker
-                .as_mut()
-                .ok_or_else(|| Error::new("errors.launch.sessionUnavailable"))?;
-            if !tracker.refresh()? {
-                if let Some(l) = self.launcher.as_mut() {
-                    l.close();
-                }
-            }
-            let result = tracker.stop(action == "force_stop_game")?;
-            if result["closed"] == true {
-                self.launcher.take();
-                self.tracker = None;
-            }
-            return Ok(result);
         }
         let i = self
             .installation
@@ -894,7 +1277,7 @@ pub fn uninstall(i: &Installation, confirmed: &str) -> Result<Value> {
     fs::physical(&game)?;
     require(
         game.is_dir()
-            && updates::installed(Some(i))?["distribution_version"]
+            && updates::installed(i.game, Some(i))?["distribution_version"]
                 .as_u64()
                 .is_some(),
         "errors.install.selectedVerifyFailed",
