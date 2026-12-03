@@ -17,6 +17,15 @@ fn run() -> Result<()> {
         println!("ember-engine {} rust", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("--live-version") {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        // Developer research tool: failures print their key, never account data.
+        if let Err(error) = ember_engine::dev::live_version(&args) {
+            eprintln!("{error}");
+            return Err(error);
+        }
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("--inspect-plan") {
         let args: Vec<_> = std::env::args_os().skip(2).collect();
         // <game dir> <manifest> <version> [game id]; the game defaults to the first catalog game.

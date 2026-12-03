@@ -240,7 +240,7 @@ pub fn run(command: &mut Command, seconds: u64) -> Result<ExitStatus> {
     }
 }
 pub fn probe(i: &Installation, runner: &Runner, helper: &Path) -> Option<String> {
-    let sdk = i.game_dir().join("bin/WebView2Loader.dll");
+    let sdk = i.webview2_loader();
     if !sdk.is_file() {
         return None;
     }
@@ -333,7 +333,7 @@ pub fn require_runtime(i: &Installation, runner: &Runner, helper: &Path) -> Resu
     for dependency in &i.install.dependencies {
         match dependency {
             Dependency::Webview2 => {
-                let ready = if i.game_dir().join("bin/WebView2Loader.dll").is_file() {
+                let ready = if i.webview2_loader().is_file() {
                     probe(i, runner, helper).is_some()
                 } else {
                     files(i)
@@ -473,7 +473,7 @@ fn prepare_webview2(
     let dir = fs::directory(&i.prefix, false)?;
     let _lock = fs::Lock::at(&dir, ".ember-runtime.lock")?;
     processes::idle(i)?;
-    let has_sdk = i.game_dir().join("bin/WebView2Loader.dll").is_file();
+    let has_sdk = i.webview2_loader().is_file();
     let ready = if has_sdk {
         probe(i, runner, helper).is_some()
     } else {

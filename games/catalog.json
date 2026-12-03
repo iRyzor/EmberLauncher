@@ -42,7 +42,9 @@
         "process_hints": ["chaoszeronightmare"],
         "upf": { "locale": "kr", "type_code": 1 },
         "manifest_format": "dpms-v1",
-        "launch": "stove-loader-shield",
+        "launch": "stove-loader",
+        "launch_args": ["bin/ssr-stove-shield.exe"],
+        "anticheat": "stove-shield",
         "dependencies": ["webview2"]
       }
     },

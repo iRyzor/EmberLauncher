@@ -1131,7 +1131,14 @@ const SYNTHETIC_INSTALL: &str = r#","install":{"folder":"SyntheticGame","loader"
     "sdk_fresh_install":"1111111111111111111111111111111111111111111111111111111111111111",
     "sdk_supported":["1111111111111111111111111111111111111111111111111111111111111111"],
     "process_hints":["syntheticgame"],"upf":{"locale":"en","type_code":2},
-    "manifest_format":"dpms-v1","launch":"stove-loader-shield","dependencies":[]}"#;
+    "manifest_format":"dpms-v1","launch":"stove-loader","launch_args":["bin/loader.exe"],"anticheat":"stove-shield","dependencies":[]}"#;
+/// Shaped like Epic Seven: loader, SDK and game executable at the game root, XIGNCODE3.
+const EPIC_SHAPED_INSTALL: &str = r#","experimental":true,"install":{"folder":"EpicShaped","loader":"ucldr_epic_loader_x64.exe","sdk":"BaseSDK.dll",
+    "boot_files":["basesdk.dll","ucldr_epic_loader_x64.exe","epicseven.exe"],"cdn":"epic-dl.example.com",
+    "sdk_fresh_install":"1111111111111111111111111111111111111111111111111111111111111111",
+    "sdk_supported":["1111111111111111111111111111111111111111111111111111111111111111"],
+    "process_hints":["EpicSeven"],"upf":{"locale":"kr","type_code":1},
+    "manifest_format":"dpms-v1","launch":"stove-loader","launch_args":["EpicSeven.exe"],"anticheat":"xigncode3","dependencies":["webview2"]}"#;
 
 #[test]
 fn install_only_paths_report_not_supported_for_news_only_games() {
@@ -1710,5 +1717,118 @@ fn an_unresolvable_runner_override_is_rejected() {
     if !cfg!(windows) {
         assert_eq!(error_key(&state), "errors.runtime.wineNotFound");
     }
+    *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+// ---- Install capabilities: launch arguments, WebView2 location, experimental games ----
+
+#[test]
+fn launch_arguments_and_webview2_follow_the_catalog() {
+    let install = czn().install.as_ref().unwrap();
+    assert_eq!(install.windows_launch_args(), [r"bin\ssr-stove-shield.exe"]);
+    assert_eq!(
+        install.webview2_loader(),
+        std::path::Path::new("bin/WebView2Loader.dll")
+    );
+    assert_eq!(install.anticheat, games::Anticheat::StoveShield);
+    assert!(!czn().experimental);
+    let epic = synthetic(EPIC_SHAPED_INSTALL);
+    let install = epic.install().unwrap();
+    assert_eq!(install.windows_launch_args(), ["EpicSeven.exe"]);
+    assert_eq!(
+        install.webview2_loader(),
+        std::path::Path::new("WebView2Loader.dll")
+    );
+    assert!(epic.experimental && install.anticheat == games::Anticheat::Xigncode3);
+    assert!(games::parse(&format!(
+        r#"{{"games":[{{"id":"x","stove_id":"STOVE_X","title":"X","brand":{{"publisher":"P","hero":["X"]}}{SYNTHETIC_INSTALL}}}]}}"#
+    ).replace(r#""anticheat":"stove-shield""#, r#""anticheat":"other""#))
+    .is_err());
+}
+
+#[test]
+fn root_level_game_detects_webview2_next_to_its_sdk() {
+    let f = fixture();
+    let epic = synthetic(EPIC_SHAPED_INSTALL);
+    let i = install::Installation::discover_for(epic, &f.i.root).unwrap();
+    assert_eq!(i.webview2_loader(), i.game_dir().join("WebView2Loader.dll"));
+    assert_eq!(
+        f.i.webview2_loader(),
+        f.i.game_dir().join("bin/WebView2Loader.dll")
+    );
+}
+
+#[test]
+fn root_level_game_passes_the_fresh_install_boot_file_check() {
+    let f = fixture();
+    let epic = synthetic(EPIC_SHAPED_INSTALL);
+    let i = install::Installation::discover_for(epic, &f.i.root).unwrap();
+    let records = vec![
+        record("BaseSDK.dll", b"synthetic-sdk", b"packed"),
+        record("ucldr_epic_loader_x64.exe", b"loader", b"packed").replacen("1|", "2|", 1),
+        record("EpicSeven.exe", b"game", b"packed").replacen("1|", "3|", 1),
+    ];
+    let raw = serde_json::to_vec(&json!({"service_code":epic.stove_id,"version_no":55,"files":records,"extract_size":"23","packed_size":"18","startpos":0})).unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    let mut receipt = manifest::plan(epic, empty.path(), &raw, 55).unwrap();
+    receipt["distribution_version"] = json!(0);
+    receipt["published_version"] = json!(55);
+    receipt["installation_root"] = json!(i.game_dir());
+    receipt["staged"] = json!([{"path":"BaseSDK.dll","staged_file":"sdk"},{"path":"ucldr_epic_loader_x64.exe","staged_file":"loader"},{"path":"EpicSeven.exe","staged_file":"game"}]);
+    for (p, data) in [
+        ("sdk", b"synthetic-sdk".as_slice()),
+        ("loader", b"loader"),
+        ("game", b"game"),
+    ] {
+        fs::atomic(&f.work.join(p), data).unwrap();
+    }
+    let result =
+        transaction::fresh_checked(&i, &f.work, &raw, 55, &receipt, &fs::sha(b"synthetic-sdk"))
+            .unwrap();
+    assert_eq!(result["verified_files"], 3);
+    assert!(i.executable().is_ok());
+    assert!(i.game_dir().join("EpicSeven.exe").is_file());
+}
+
+#[test]
+fn experimental_games_need_explicit_acceptance_for_launch_and_install() {
+    let f = fixture();
+    *install::TEST_LOCATION.lock().unwrap() = Some(f.temp.path().join("private"));
+    let epic = synthetic(EPIC_SHAPED_INSTALL);
+    let shared = Arc::new(Mutex::new(engine::Engine::with_games(
+        Some(f.i.root.clone()),
+        f.temp.path().join("helper"),
+        vec![czn(), epic],
+    )));
+    connect(&shared);
+    let id = epic.id.as_str();
+    let refused = "errors.games.experimentalNotAccepted";
+    for (action, payload) in [
+        ("launch", json!({"game_id":id})),
+        ("launch", json!({"game_id":id,"accept_experimental":"yes"})),
+        ("prepare", json!({"game_id":id})),
+        (
+            "bootstrap",
+            json!({"game_id":id,"prefix":"/x","runner":"wine"}),
+        ),
+        (
+            "new_installation",
+            json!({"game_id":id,"root":f.i.root,"runner":"wine"}),
+        ),
+    ] {
+        let state = engine::Engine::dispatch(&shared, action, &payload);
+        assert_eq!(error_key(&state), refused, "{action} {payload}");
+    }
+    // Accepted: the request proceeds past the gate (and stops at a later check).
+    for (action, payload) in [
+        ("launch", json!({"game_id":id,"accept_experimental":true})),
+        ("prepare", json!({"game_id":id,"accept_experimental":true})),
+    ] {
+        let state = engine::Engine::dispatch(&shared, action, &payload);
+        assert_ne!(error_key(&state), refused, "{action}");
+    }
+    // A catalog game that is not experimental never asks.
+    let state = engine::Engine::dispatch(&shared, "launch", &ctx());
+    assert_ne!(error_key(&state), refused);
     *install::TEST_LOCATION.lock().unwrap() = None;
 }

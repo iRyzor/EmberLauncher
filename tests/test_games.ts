@@ -56,6 +56,11 @@ test("games.ts mirrors the catalog in order", () => {
     assert.deepEqual(game.tagline, entry.brand.tagline ?? null);
     assert.equal(game.newsPage, entry.news?.page ?? null);
     assert.equal(game.newsLanguage, entry.news?.language ?? null);
+    assert.equal(game.experimental, entry.experimental === true);
+    // A game that is not on the STOVE shield must be flagged experimental.
+    if (entry.install && entry.install.anticheat !== "stove-shield")
+      assert.ok(game.experimental, entry.id);
+    assert.equal(game.anticheat === null, !entry.install);
     assert.deepEqual(game.categories, [
       ...new Set((entry.news?.boards ?? []).map((b: any) => b.category)),
     ]);

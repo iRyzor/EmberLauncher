@@ -17,10 +17,22 @@ export type Game = {
   newsPage: string | null;
   // News category ids in catalog order, without duplicates.
   categories: string[];
+  // Untested on Linux: install and launch ask for confirmation first.
+  experimental: boolean;
+  // Display name of the game's anti-cheat; null for news-only games.
+  anticheat: string | null;
+};
+
+// Product names, not translated.
+const anticheatNames: Record<string, string> = {
+  "stove-shield": "STOVE Shield",
+  xigncode3: "XIGNCODE3",
 };
 
 function toGame(game: CatalogGame): Game {
   const news = "news" in game ? (game.news as CatalogGame["news"]) : undefined;
+  const install =
+    "install" in game ? (game.install as { anticheat: string }) : undefined;
   return {
     id: game.id,
     title: game.title,
@@ -31,6 +43,10 @@ function toGame(game: CatalogGame): Game {
     newsLanguage: news?.language ?? null,
     newsPage: news?.page ?? null,
     categories: [...new Set(news?.boards.map((board) => board.category))],
+    experimental: "experimental" in game && game.experimental === true,
+    anticheat: install
+      ? (anticheatNames[install.anticheat] ?? install.anticheat)
+      : null,
   };
 }
 export const games: Game[] = catalog.games.map(toGame);
