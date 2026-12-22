@@ -528,48 +528,6 @@ fn automation_respects_the_preference_and_does_not_retry_failures() {
     assert_eq!(checked, [gid(), bid()]);
 }
 
-#[test]
-fn launch_and_update_take_over_an_automatic_download_but_not_a_check() {
-    for action in ["launch", "update"] {
-        let w = world(54, b"old");
-        w.shared.lock().unwrap().job =
-            json!({"kind":"check_updates","game_id":gid(),"running":true,"automatic":true});
-        let state = w.call(action, ctx());
-        assert_eq!(
-            error_key(&state),
-            if action == "launch" {
-                "errors.engine.waitForOperation"
-            } else {
-                "errors.engine.operationInProgress"
-            }
-        );
-        w.shared.lock().unwrap().job = Value::Null;
-        w.call(
-            "settings",
-            json!({"game_id":gid(),"overrides":{"auto_update":true}}),
-        );
-        w.call("poll", json!({}));
-        wait_job(&w.shared);
-        w.server.slow(true);
-        assert_eq!(w.call("poll", json!({}))["job"]["kind"], "prepare");
-        w.wait_package();
-        // Other actions are not allowed to pre-empt it.
-        let state = w.call("check_updates", ctx());
-        assert_eq!(error_key(&state), "errors.engine.operationInProgress");
-        let state = w.call(action, ctx());
-        assert!(state["error"].is_null(), "{action} {state}");
-        if action == "launch" {
-            assert_eq!(state["job"]["result"]["cancelled"], true, "{state}");
-            assert_eq!(state["games"][gid()]["launch_phase"], "launch_info_sent");
-        } else {
-            assert_eq!(state["job"]["kind"], "update");
-            w.server.slow(false);
-            let state = wait_job(&w.shared);
-            assert_eq!(state["job"]["result"]["updated"], true, "{state}");
-        }
-    }
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn play_time_runs_from_the_first_sight_of_the_game_until_it_ends() {
@@ -786,4 +744,443 @@ fn open_folder_needs_an_installed_game() {
         error_key(&w.call("open_folder", ctx())),
         "errors.install.selectedVerifyFailed"
     );
+}
+
+impl World {
+    fn poll(&self) -> Value {
+        self.call("poll", json!({}))
+    }
+    fn automatic_updates(&self, enabled: bool) {
+        let state = self.call(
+            "settings",
+            json!({"game_id":gid(),"overrides":{"auto_update":enabled}}),
+        );
+        assert!(state["error"].is_null(), "{state}");
+    }
+    /// Publishes the manifest of the installed version 54, which `verify` needs.
+    fn publish_installed(&self) {
+        let id = &czn().stove_id;
+        self.server.file(
+            &format!("/game/dpms_{id}/{id}_54.json"),
+            200,
+            serde_json::to_vec(&json!({"service_code":id,"version_no":54,"files":[],"extract_size":"0","packed_size":"0"})).unwrap(),
+        );
+    }
+    /// Lets the pause after a user's job pass.
+    fn rest(&self) {
+        self.shared.lock().unwrap().age_user_job(31);
+    }
+    /// Runs the automatic check and leaves the slow automatic download running.
+    fn start_slow_download(&self) {
+        self.automatic_updates(true);
+        assert_eq!(self.poll()["job"]["kind"], "check_updates");
+        wait_job(&self.shared);
+        self.server.slow(true);
+        assert_eq!(self.poll()["job"]["kind"], "prepare");
+        self.wait_package();
+    }
+    fn staging(&self) -> std::path::PathBuf {
+        self.shared.lock().unwrap().staging.clone()
+    }
+    /// A leftover interrupted download of this game.
+    fn leftover(&self, name: &str, version: u64) -> std::path::PathBuf {
+        let folder = self.staging().join(format!("update-{name}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        fs::atomic_json(
+            &folder.join("downloading.json"),
+            &json!({"root":self.f.i.game_dir(),"published_version":version}),
+        )
+        .unwrap();
+        folder
+    }
+}
+
+/// A runner that accepts anything, and a prefix that needs no initialisation.
+#[cfg(unix)]
+fn bootstrap_request(w: &World) -> Value {
+    use std::os::unix::fs::PermissionsExt;
+    let runner = w.f.temp.path().join("runner");
+    std::fs::write(&runner, "#!/bin/sh\nsleep 0.2\nexit 0\n").unwrap();
+    std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let prefix = w.f.temp.path().join("fresh-prefix");
+    let webview = prefix.join("drive_c/Program Files/Microsoft/EdgeWebView/Application/1.0.0.0");
+    for folder in [&webview, &prefix.join("drive_c/windows")] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    for name in ["msedgewebview2.exe", "msedge.dll", "icudtl.dat"] {
+        std::fs::write(webview.join(name), b"x").unwrap();
+    }
+    std::fs::write(prefix.join("system.reg"), b"x").unwrap();
+    fs::atomic_json(
+        &prefix.join(".ember-prefix.json"),
+        &json!({"owner":"ember-launcher","schema":1}),
+    )
+    .unwrap();
+    json!({"prefix":prefix,"runner":runner,"accept_experimental":true})
+}
+
+#[cfg(unix)]
+#[test]
+fn a_finished_bootstrap_keeps_its_job_identity() {
+    for blocked in [false, true] {
+        let w = world(55, b"new");
+        let state = w.call("bootstrap", bootstrap_request(&w));
+        assert!(state["error"].is_null(), "{state}");
+        if blocked {
+            game(&mut w.shared.lock().unwrap()).launcher = Some(launch::Launcher::testing());
+        }
+        let job = wait_job(&w.shared)["job"].clone();
+        assert_eq!(job["kind"], "bootstrap", "{job}");
+        assert_eq!(job["game_id"], Value::Null);
+        assert_eq!(job["automatic"], false);
+        assert_eq!(job["running"], false);
+        if blocked {
+            assert_eq!(
+                job["error"]["key"],
+                "errors.install.closeGameBeforeChangeInstall"
+            );
+        } else {
+            assert_eq!(job["result"], json!({"prefix_created":true}), "{job}");
+        }
+    }
+}
+
+#[test]
+fn user_actions_take_over_an_automatic_download_which_resumes_later() {
+    for action in ["launch", "update", "verify", "check_updates", "logout"] {
+        let w = world(54, b"old");
+        w.publish_installed();
+        w.start_slow_download();
+        let state = w.call(action, ctx());
+        assert!(state["error"].is_null(), "{action} {state}");
+        w.server.slow(false);
+        match action {
+            "launch" => {
+                assert_eq!(state["job"]["result"]["cancelled"], true, "{state}");
+                assert_eq!(state["games"][gid()]["launch_phase"], "launch_info_sent");
+                // Not while the game runs; once it is closed the download resumes.
+                assert_eq!(w.poll()["job"]["running"], false);
+                game(&mut w.shared.lock().unwrap()).launcher = None;
+            }
+            "logout" => {
+                assert_eq!(state["connected"], false);
+                assert_eq!(w.poll()["job"]["running"], false);
+                // Logout dropped the client: tests must never build a real one.
+                w.shared.lock().unwrap().client = Some(client());
+                connect(&w.shared);
+            }
+            _ => {
+                assert_eq!(state["job"]["kind"], action, "{state}");
+                assert_eq!(state["job"]["automatic"], false);
+                wait_job(&w.shared);
+            }
+        }
+        if action == "update" {
+            // The update already installed it; nothing is left to download.
+            w.rest();
+            assert_eq!(w.poll()["job"]["kind"], "update");
+            continue;
+        }
+        w.rest();
+        let state = w.poll();
+        assert_eq!(state["job"]["kind"], "prepare", "{action} {state}");
+        assert_eq!(state["job"]["automatic"], true);
+        assert_eq!(wait_job(&w.shared)["games"][gid()]["prepared"], true);
+    }
+}
+
+#[test]
+fn invalid_requests_leave_an_automatic_download_alone() {
+    let w = world(54, b"old");
+    w.start_slow_download();
+    for (action, payload, key) in [
+        ("apply_update", ctx(), "errors.updates.prepareFilesFirst"),
+        ("recover_update", json!({}), "errors.games.unknown"),
+        (
+            "update",
+            json!({"game_id":gid(),"launch":"yes"}),
+            "errors.request.invalid",
+        ),
+        ("uninstall", ctx(), "errors.uninstall.confirmPath"),
+        (
+            "bootstrap",
+            json!({"prefix":"","runner":"","accept_experimental":true}),
+            "errors.install.specifyPrefixAndWine",
+        ),
+        (
+            "settings",
+            json!({"game_id":gid(),"overrides":{"env":"nonsense"}}),
+            "errors.install.invalidEnvVarFormat",
+        ),
+        (
+            "new_installation",
+            json!({}),
+            "errors.install.specifyFolderAndWine",
+        ),
+    ] {
+        let state = w.call(action, payload);
+        assert_eq!(error_key(&state), key, "{action} {state}");
+        assert_eq!(state["job"]["running"], true, "{action}");
+        assert!(state["job"]["cancelling"].is_null(), "{action}");
+    }
+    // Nothing that works without the slot cancels it either.
+    w.call("preferences", json!({"notifications":false}));
+    w.automatic_updates(true);
+    let state = w.poll();
+    assert!(state["job"]["cancelling"].is_null(), "{state}");
+    // The user's own cancellation is final.
+    w.call("cancel_download", ctx());
+    w.server.slow(false);
+    wait_job(&w.shared);
+    assert_eq!(w.poll()["job"]["running"], false);
+}
+
+#[test]
+fn user_actions_wait_for_an_automatic_check() {
+    for action in ["launch", "check_updates", "prepare"] {
+        let w = world(54, b"old");
+        w.shared.lock().unwrap().client = Some(auth::Client::testing(|_, _, _, _| {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(
+                json!({"live_version":55,"live_project_url":manifest::default_url(czn(), 55).unwrap()}),
+            )
+        }));
+        assert_eq!(w.poll()["job"]["kind"], "check_updates");
+        // The launch itself would talk to STOVE; the check's slot is what matters.
+        let state = w.call(action, ctx());
+        assert!(state["error"].is_null(), "{action} {state}");
+        if action == "launch" {
+            assert_eq!(state["job"]["kind"], "check_updates");
+            assert_eq!(state["job"]["running"], false);
+            assert!(state["job"]["result"]["cancelled"].is_null(), "{state}");
+        } else {
+            assert_eq!(state["job"]["kind"], action);
+        }
+        wait_job(&w.shared);
+    }
+}
+
+#[test]
+fn automation_leaves_a_users_finished_job_on_screen() {
+    let w = world(54, b"old");
+    w.publish_installed();
+    w.call("verify", ctx());
+    assert!(wait_job(&w.shared)["job"]["error"].is_null());
+    w.automatic_updates(true);
+    assert_eq!(w.poll()["job"]["kind"], "verify");
+    w.shared.lock().unwrap().age_user_job(29);
+    assert_eq!(w.poll()["job"]["kind"], "verify");
+    w.rest();
+    assert_eq!(w.poll()["job"]["kind"], "check_updates");
+    wait_job(&w.shared);
+    drop(w);
+    // An error stays however long ago it happened.
+    let w = world(54, b"old");
+    w.shared.lock().unwrap().job =
+        json!({"kind":"verify","running":false,"error":{"key":"x"},"automatic":false});
+    w.rest();
+    assert_eq!(w.poll()["job"]["kind"], "verify");
+    w.call("check_updates", ctx());
+    wait_job(&w.shared);
+    w.rest();
+    assert_eq!(w.poll()["job"]["automatic"], true);
+}
+
+#[test]
+fn a_current_or_updated_game_forgets_older_interrupted_downloads() {
+    // A cancelled repair is resumable as such; a plain update on a current game drops it.
+    let w = world(55, b"bad");
+    let repair = w.leftover("repair", 55);
+    let state = w.call("state", json!({}));
+    assert_eq!(state["games"][gid()]["resumable_repair"], true, "{state}");
+    let state = w.update(false, false);
+    assert!(
+        state["games"][gid()]["resumable_download"].is_null(),
+        "{state}"
+    );
+    assert_eq!(state["games"][gid()]["resumable_repair"], false);
+    assert!(!repair.exists());
+    drop(w);
+    for manual in [false, true] {
+        let w = world(54, b"old");
+        let older = w.leftover("older", 54);
+        let newer = w.leftover("newer", 56);
+        if manual {
+            w.call("prepare", ctx());
+            wait_job(&w.shared);
+            w.call("apply_update", ctx());
+            wait_job(&w.shared);
+        } else {
+            w.update(false, false);
+        }
+        assert_eq!(w.data(), b"new");
+        assert!(!older.exists() && newer.exists(), "manual {manual}");
+        let state = w.call("state", json!({}));
+        assert_eq!(state["games"][gid()]["resumable_repair"], false);
+    }
+}
+
+#[test]
+fn automatic_downloads_work_without_the_startup_check_and_follow_changes() {
+    let w = world(54, b"old");
+    w.call("preferences", json!({"check_on_start":false}));
+    assert_eq!(w.poll()["job"], Value::Null);
+    let run = || {
+        for kind in ["check_updates", "prepare"] {
+            let state = w.poll();
+            assert_eq!(state["job"]["kind"], kind, "{state}");
+            assert_eq!(state["job"]["running"], true, "{state}");
+            wait_job(&w.shared);
+        }
+        assert_eq!(w.poll()["job"]["running"], false);
+    };
+    let forget = || {
+        let mut e = w.shared.lock().unwrap();
+        game(&mut e).prepared = None;
+        game(&mut e).updates = Value::Null;
+    };
+    // Enabled during the run.
+    w.automatic_updates(true);
+    run();
+    // Connecting again during the run.
+    forget();
+    w.call("logout", json!({}));
+    w.shared.lock().unwrap().client = Some(auth::Client::testing(|_, url, _, _| {
+        Ok(if url.ends_with("signin") {
+            json!({"access_token":"PRIVATE_A","refresh_token":"PRIVATE_R","member":{"member_no":"123"}})
+        } else {
+            json!({"live_version":55,"live_project_url":manifest::default_url(czn(), 55).unwrap()})
+        })
+    }));
+    w.shared.lock().unwrap().remember_session = true;
+    remember::save(&auth::Session(
+        json!({"refresh_token":"PRIVATE_R","member_no":"123"}),
+    ))
+    .unwrap();
+    w.call("restore_session", json!({"retry":true}));
+    assert_eq!(wait_job(&w.shared)["connected"], true);
+    w.rest();
+    run();
+    remember::delete().unwrap();
+    // A start with the setting already on, and no startup check.
+    drop(w);
+    let w = world(54, b"old");
+    w.call("preferences", json!({"check_on_start":false}));
+    install::save_game_overrides(gid(), &json!({"auto_update":true})).unwrap();
+    assert_eq!(w.poll()["job"]["kind"], "check_updates");
+}
+
+#[test]
+fn the_apply_step_drops_the_download_figures() {
+    let w = world(54, b"old");
+    let state = w.update(false, false);
+    assert_eq!(state["job"]["step"], "apply", "{state}");
+    assert!(state["job"].get("progress").is_none(), "{state}");
+    assert!(state["job"].get("detail").is_none(), "{state}");
+}
+
+#[test]
+fn a_large_plan_stays_small_in_snapshots() {
+    let w = world(54, b"old");
+    let folder = w.f.temp.path().join("large");
+    std::fs::create_dir(&folder).unwrap();
+    let path = |n: usize| format!("content/{}/{n:05}.bin", "directory".repeat(8));
+    let records: Vec<String> = (0..5000)
+        .map(|n| record(&path(n), b"new", b"packed").replacen("1|", &format!("{n}|"), 1))
+        .collect();
+    let raw = manifest_raw(records, 15000, 30000);
+    let entries: Vec<Value> = (0..5000)
+        .map(|n| json!({"path":path(n),"kind":"F","status":"missing"}))
+        .collect();
+    fs::atomic(&folder.join("manifest.json"), &raw).unwrap();
+    fs::atomic_json(
+        &folder.join("prepared.json"),
+        &json!({"manifest_sha256":fs::sha(&raw),"published_version":55,"distribution_version":54,"download_bytes":30000,"entries":entries}),
+    )
+    .unwrap();
+    game(&mut w.shared.lock().unwrap()).prepared = Some(folder);
+    let state = w.call("state", json!({}));
+    let summary = &state["games"][gid()]["prepared_summary"];
+    assert_eq!(summary["change_count"], 5000, "{summary}");
+    assert_eq!(summary["changes"].as_array().unwrap().len(), 200);
+    assert!(state.to_string().len() < 100_000);
+}
+
+#[test]
+fn repair_restores_a_missing_executable() {
+    let w = world(55, b"new");
+    let (a, b) = (gzip(b"loader"), gzip(b"new"));
+    publish(
+        &w.server,
+        vec![
+            record(loader(), b"loader", &a),
+            record("bin/data.txt", b"new", &b)
+                .replacen("|1|gz|", "|2|gz|", 1)
+                .replacen("1|", "2|", 1),
+        ],
+        9,
+        vec![a, b],
+    );
+    std::fs::remove_file(w.f.i.game_dir().join(loader())).unwrap();
+    let state = w.call("state", json!({}));
+    assert_eq!(state["games"][gid()]["game_installed"], false);
+    assert_eq!(state["games"][gid()]["repairable"], true);
+    let state = w.update(false, true);
+    assert!(state["job"]["error"].is_null(), "{state}");
+    assert_eq!(state["job"]["result"]["repaired_files"], 1);
+    assert_eq!(state["games"][gid()]["game_installed"], true);
+    std::fs::remove_dir_all(w.f.i.game_dir()).unwrap();
+    let state = w.call("state", json!({}));
+    assert_eq!(state["games"][gid()]["repairable"], false);
+}
+
+#[test]
+fn a_finished_launch_does_not_hide_the_sign_in_code() {
+    let w = world(55, b"new");
+    let launcher = |phase: &str| {
+        let launcher = launch::Launcher::testing();
+        *launcher.state.lock().unwrap() = json!({"phase":phase,"detail":{"key":"launch"}});
+        game(&mut w.shared.lock().unwrap()).launcher = Some(launcher);
+    };
+    let set = |phase: &str, image: Option<&str>| {
+        let mut e = w.shared.lock().unwrap();
+        e.phase = phase.into();
+        e.detail = msg(phase);
+        e.image = image.map(String::from);
+    };
+    for over in ["launch_error", "launch_closed"] {
+        launcher(over);
+        for (phase, image) in [("qr_pending", Some("qr")), ("qr_expired", None)] {
+            set(phase, image);
+            let state = w.call("state", json!({}));
+            assert_eq!(state["phase"], phase, "{over}");
+            assert_eq!(state["detail"]["key"], phase);
+        }
+        set("ready", None);
+        assert_eq!(w.call("state", json!({}))["phase"], over);
+    }
+    launcher("launch_info_sent");
+    set("qr_pending", Some("qr"));
+    assert_eq!(w.call("state", json!({}))["phase"], "launch_info_sent");
+}
+
+#[test]
+fn a_failed_update_leaves_launch_usable() {
+    let w = world(54, b"old");
+    let id = &czn().stove_id;
+    w.server.file(
+        &format!("/game/dpms_{id}/{id}_55.json"),
+        200,
+        b"{\"service_code\":\"other\"}".to_vec(),
+    );
+    let state = w.update(true, false);
+    assert_eq!(
+        state["job"]["error"]["key"], "errors.manifest.unexpectedIdentity",
+        "{state}"
+    );
+    assert_eq!(state["games"][gid()]["version"], 54);
+    assert_eq!(state["games"][gid()]["recovery_needed"], false);
+    let state = w.call("launch", ctx());
+    assert!(state["error"].is_null(), "{state}");
+    assert_eq!(state["games"][gid()]["launch_phase"], "launch_info_sent");
 }

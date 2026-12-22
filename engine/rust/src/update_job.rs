@@ -143,7 +143,8 @@ impl Worker {
             .as_u64()
             .ok_or_else(|| Error::new("errors.download.invalidVersion"))?;
         let repair = payload["repair"] == true;
-        if !repair && installed.is_some_and(|v| version <= v) {
+        if let Some(current) = installed.filter(|v| !repair && version <= *v) {
+            download::discard_pending(&i, &self.staging, current);
             return Ok((None, 0));
         }
         // A repair always plans again against the files on disk.
@@ -166,6 +167,7 @@ impl Worker {
         let same_version = installed == Some(version);
         let summary = updates::summary(i.game, &folder)?;
         if same_version && summary["change_count"] == 0 {
+            download::discard_pending(&i, &self.staging, version);
             return Ok((None, 0));
         }
         self.new_prepared = Some(folder.clone());
@@ -184,6 +186,7 @@ impl Worker {
         }
         self.new_prepared = None;
         self.discard_prepared(shared);
+        download::discard_pending(&i, &self.staging, version);
         let repaired = if same_version { changes } else { 0 };
         Ok((Some(version), repaired))
     }
@@ -212,6 +215,13 @@ impl Worker {
             }
         }
         e.job["step"] = json!(step);
+        if step == "apply" {
+            // The download figures no longer describe what the job is doing.
+            if let Some(job) = e.job.as_object_mut() {
+                job.remove("progress");
+                job.remove("detail");
+            }
+        }
         Ok(())
     }
 }

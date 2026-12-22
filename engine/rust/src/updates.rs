@@ -50,6 +50,7 @@ pub fn published(game: &Game, raw: &Value, installed: u64) -> Result<Value> {
         json!({"game_id":game.stove_id,"distribution_version":installed,"published_version":latest,"remote_checked":true,"update_available":latest>installed,"remote_older":latest<installed,"project_url":url}),
     )
 }
+const LISTED_CHANGES: usize = 200;
 pub fn summary(game: &Game, folder: &Path) -> Result<Value> {
     let raw = fs::read(&folder.join("manifest.json"), manifest::LIMIT)?;
     let receipt = fs::json(&folder.join("prepared.json"))?;
@@ -64,9 +65,16 @@ pub fn summary(game: &Game, folder: &Path) -> Result<Value> {
     let entries = receipt["entries"]
         .as_array()
         .ok_or_else(|| Error::new("errors.updates.invalidPreparation"))?;
-    let changes:Vec<_>=entries.iter().filter(|x|matches!(x["status"].as_str(),Some("missing"|"modified"|"remove"))).map(|x|json!({"path":x["path"],"action":if x["kind"]=="R"{"delete"}else if x["status"]=="missing"{"create"}else{"replace"}})).collect();
+    let changed = entries.iter().filter(|x| {
+        matches!(
+            x["status"].as_str(),
+            Some("missing" | "modified" | "remove")
+        )
+    });
+    // The list only illustrates the plan; snapshots must stay small. The count is exact.
+    let changes:Vec<_>=changed.clone().take(LISTED_CHANGES).map(|x|json!({"path":x["path"],"action":if x["kind"]=="R"{"delete"}else if x["status"]=="missing"{"create"}else{"replace"}})).collect();
     Ok(
-        json!({"installed_version":receipt["distribution_version"],"published_version":version,"download_bytes":receipt["download_bytes"],"change_count":changes.len(),"changes":changes}),
+        json!({"installed_version":receipt["distribution_version"],"published_version":version,"download_bytes":receipt["download_bytes"],"change_count":changed.count(),"changes":changes}),
     )
 }
 pub fn recovery(i: Option<&Installation>) -> bool {
