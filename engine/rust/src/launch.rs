@@ -4,7 +4,7 @@ use crate::{
     fs,
     games::{Game, LaunchStrategy},
     install::Installation,
-    msg, require, runtime, Error, Result,
+    msg, msg_with, require, runtime, sdk, Error, Result,
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -91,6 +91,11 @@ impl Handshake {
                 payload.len(),
             )
         };
+        // A newer SDK may send packets this build does not know. Only a bad or
+        // repeated session request (1000) ends the channel.
+        if action < 0 && id != 1000 {
+            return Ok(Vec::new());
+        }
         require(action >= 0, "errors.launch.sdkExchangeFailed")?;
         if action == 2 {
             return Ok(Vec::new());
@@ -145,8 +150,26 @@ fn status(state: &Arc<Mutex<Value>>, phase: &str, detail: &str, heartbeats: u64)
         *v = json!({"phase":phase,"detail":msg(detail),"heartbeats":heartbeats});
     }
 }
+/// The message for a failed launch. `untested` names an SDK that is not known to
+/// work and did not connect during this launch.
+fn failure_detail(error: &str, channel_config: bool, untested: Option<&str>) -> Value {
+    if error == NETWORK_ERROR {
+        msg(NETWORK_ERROR)
+    } else if channel_config {
+        msg("errors.launch.sdkChannelConfigNeedsReview")
+    } else if let Some(version) = untested {
+        msg_with(
+            "errors.launch.untestedSdkFailed",
+            json!({ "version": version }),
+        )
+    } else {
+        msg("errors.launch.sdkStartupExchangeFailed")
+    }
+}
 pub struct Launcher {
     pub state: Arc<Mutex<Value>>,
+    /// An untested SDK completed the connection during this launch.
+    confirmed: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     done: mpsc::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
@@ -159,11 +182,6 @@ impl Launcher {
         tokens: Value,
         gds: Value,
     ) -> Result<Self> {
-        let sdk = i.game_dir().join(&i.install.sdk);
-        require(
-            i.install.sdk_supported(&fs::hash_path(&sdk, false)?),
-            "errors.launch.installedSdkNeedsProfile",
-        )?;
         i.executable()?;
         require(
             helper.is_file() && (cfg!(windows) || crate::runtime::resolve(&runner.path).is_some()),
@@ -182,6 +200,8 @@ impl Launcher {
                 })
                 .unwrap_or_default()
         };
+        // Not a reason to refuse the launch; it only explains a later failure.
+        let mut channel_config = false;
         for user in users {
             if let Ok(entries) = std::fs::read_dir(user) {
                 for entry in entries.flatten() {
@@ -191,16 +211,16 @@ impl Launcher {
                         .starts_with("STOVEPCSDK3")
                         && entry.path().join("StoveConfigs/launcherData.json").exists()
                     {
-                        return Err(Error::new("errors.launch.sdkChannelConfigNeedsReview"));
+                        channel_config = true;
                     }
                 }
             }
         }
         let lock = fs::Lock::game(&i.game_dir())?;
-        require(
-            i.install.sdk_supported(&fs::hash_path(&sdk, false)?),
-            "errors.launch.sdkChangedBeforeStart",
-        )?;
+        // The SDK never blocks a launch, whatever its hash, or if it is missing.
+        let untested = sdk::inspect(&i).filter(|s| !s.tested);
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let local_confirmed = confirmed.clone();
         let state = Arc::new(Mutex::new(
             json!({"phase":"launch_preparing","detail":msg("state.preparingSdkChannel"),"heartbeats":0}),
         ));
@@ -214,26 +234,43 @@ impl Launcher {
             let received = tokens.0["_received_at_ms"]
                 .as_u64()
                 .unwrap_or((crate::now() * 1000.0) as u64);
+            let connected = || {
+                if let Some(sdk) = &untested {
+                    if !local_confirmed.swap(true, Ordering::Relaxed) {
+                        // Failing to remember it only brings the notice back.
+                        let _ = sdk::confirm(&i, &sdk.hash);
+                    }
+                }
+            };
             let result = Handshake::new(i.game, &gds, std::mem::take(&mut tokens.0), received)
                 .and_then(|handshake| {
-                    worker(&i, &runner, &helper, handshake, &local_state, &local_stop)
+                    worker(
+                        &i,
+                        &runner,
+                        &helper,
+                        handshake,
+                        &local_state,
+                        &local_stop,
+                        &connected,
+                    )
                 });
-            if result.is_err() && !local_stop.load(Ordering::Relaxed) {
-                let detail = if result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| error.key == NETWORK_ERROR)
-                {
-                    NETWORK_ERROR
-                } else {
-                    "errors.launch.sdkStartupExchangeFailed"
-                };
-                status(&local_state, "launch_error", detail, 0);
+            if let Err(error) = result {
+                if !local_stop.load(Ordering::Relaxed) {
+                    let failed = untested
+                        .as_ref()
+                        .filter(|_| !local_confirmed.load(Ordering::Relaxed))
+                        .map(|s| s.label());
+                    let detail = failure_detail(&error.key, channel_config, failed);
+                    if let Ok(mut v) = local_state.lock() {
+                        *v = json!({"phase":"launch_error","detail":detail,"heartbeats":0});
+                    }
+                }
             }
             let _ = tx.send(());
         });
         Ok(Self {
             state,
+            confirmed,
             stop,
             done,
             thread: Some(thread),
@@ -243,6 +280,9 @@ impl Launcher {
         self.state.lock().map(|s| s.clone()).unwrap_or(
             json!({"phase":"launch_error","detail":msg("errors.engine.unavailable"),"heartbeats":0}),
         )
+    }
+    pub fn sdk_confirmed(&self) -> bool {
+        self.confirmed.load(Ordering::Relaxed)
     }
     pub fn close(&mut self) {
         if self.thread.is_none() {
@@ -300,6 +340,7 @@ fn worker(
     mut handshake: Handshake,
     state: &Arc<Mutex<Value>>,
     stop: &Arc<AtomicBool>,
+    connected: &dyn Fn(),
 ) -> Result<()> {
     let pipe = format!(
         r"\\.\pipe\15BADE76-0E87-422B-A75B-B2049FE5F5F5\{}",
@@ -455,6 +496,9 @@ fn worker(
                             "state.sessionDataSent",
                             handshake.heartbeat(),
                         );
+                        if handshake.heartbeat() >= 1 {
+                            connected();
+                        }
                     }
                 }
             }
@@ -473,6 +517,7 @@ impl Launcher {
             state: Arc::new(Mutex::new(
                 json!({"phase":"launch_info_sent","detail":msg("state.sessionDataSent"),"heartbeats":1}),
             )),
+            confirmed: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
             done,
             thread: None,
@@ -515,6 +560,7 @@ mod network_tests {
             .unwrap(),
             &state,
             &stop,
+            &|| panic!("a failed launch never connects"),
         )
         .unwrap_err();
         assert_eq!(error.key, NETWORK_ERROR);
@@ -522,6 +568,68 @@ mod network_tests {
         assert!(!error.to_string().contains("1058"));
         assert!(!error.to_string().contains("synthetic"));
         assert!(!installation.root.exists());
+    }
+}
+
+#[cfg(test)]
+mod sdk_tolerance_tests {
+    use super::*;
+
+    fn handshake() -> Handshake {
+        Handshake::new(
+            crate::games::primary(),
+            &json!({"nation":"US","regulation":"ETC","timezone":"Etc/UTC","utc_offset":0,"lang":"en"}),
+            json!({"access_token":"synthetic-access", "refresh_token":"synthetic-refresh"}),
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unknown_packets_and_odd_heartbeats_are_ignored() {
+        let mut handshake = handshake();
+        for (id, payload) in [
+            (4242u16, br#"{"code":0,"value":""}"#.as_slice()),
+            (1001, br#"{"code":0,"value":"new-shape"}"#),
+            (1001, b"not json"),
+            (4242, br#"{"code":9}"#),
+        ] {
+            assert!(handshake.receive(id, payload).unwrap().is_empty());
+        }
+        assert_eq!(handshake.heartbeat(), 0);
+    }
+
+    #[test]
+    fn a_bad_or_repeated_session_request_still_fails() {
+        let bad = handshake().receive(1000, br#"{"code":0,"value":{}}"#);
+        assert_eq!(bad.unwrap_err().key, "errors.launch.sdkExchangeFailed");
+        let mut handshake = handshake();
+        // The state after the responses were sent.
+        let committed = unsafe {
+            ember_protocol::sdk::ember_sdk_step(handshake.handle, 1, 0, std::ptr::null(), 0)
+        };
+        assert_eq!(committed, 0);
+        let repeated = handshake.receive(1000, br#"{"code":0,"value":{"processId":"1"}}"#);
+        assert_eq!(repeated.unwrap_err().key, "errors.launch.sdkExchangeFailed");
+    }
+
+    #[test]
+    fn failure_detail_prefers_the_most_specific_cause() {
+        assert_eq!(
+            failure_detail(NETWORK_ERROR, true, Some("1.2"))["key"],
+            NETWORK_ERROR
+        );
+        assert_eq!(
+            failure_detail("x", true, Some("1.2"))["key"],
+            "errors.launch.sdkChannelConfigNeedsReview"
+        );
+        let untested = failure_detail("x", false, Some("1.2"));
+        assert_eq!(untested["key"], "errors.launch.untestedSdkFailed");
+        assert_eq!(untested["params"]["version"], "1.2");
+        assert_eq!(
+            failure_detail("x", false, None)["key"],
+            "errors.launch.sdkStartupExchangeFailed"
+        );
     }
 }
 

@@ -241,9 +241,8 @@ class Install(unittest.TestCase):
         self.assertEqual(install["loader"], "bin/ucldr_Fake_GL_loader_x64.exe")
         self.assertEqual(install["launch_args"], ["bin/Fake.exe"])
         self.assertEqual(install["sdk"], "bin/BaseSDK.dll")
-        self.assertEqual(install["boot_files"], ["bin/basesdk.dll", "bin/ucldr_fake_gl_loader_x64.exe", "bin/fake.exe"])
-        self.assertEqual(install["sdk_fresh_install"], hashlib.sha256(SDK).hexdigest())
-        self.assertEqual(install["sdk_supported"], [install["sdk_fresh_install"]])
+        self.assertEqual(install["boot_files"], ["bin/ucldr_fake_gl_loader_x64.exe", "bin/fake.exe"])
+        self.assertEqual(install["sdk_tested"], [hashlib.sha256(SDK).hexdigest()])
         self.assertEqual(install["anticheat"], "xigncode3")
         self.assertEqual(install["dependencies"], ["webview2"])
         self.assertEqual(install["process_hints"], ["fake"])
@@ -264,10 +263,10 @@ class Install(unittest.TestCase):
             self.derive()
 
     def test_existing_hashes_and_case_kept(self):
-        old = {"sdk_supported": ["a" * 64], "loader": "bin/ucldr_fake_gl_loader_x64.exe", "dependencies": ["webview2"],
+        old = {"sdk_tested": ["a" * 64], "loader": "bin/ucldr_fake_gl_loader_x64.exe", "dependencies": ["webview2"],
                "upf": {"locale": "en", "type_code": 2}, "process_hints": ["old"]}
         install, _, notes = self.derive(old, extra=[record(4, "/bin/xnina.xem", chunk=4)])
-        self.assertEqual(install["sdk_supported"], ["a" * 64, hashlib.sha256(SDK).hexdigest()])
+        self.assertEqual(install["sdk_tested"], ["a" * 64, hashlib.sha256(SDK).hexdigest()])
         self.assertEqual(install["loader"], "bin/ucldr_fake_gl_loader_x64.exe")
         self.assertEqual(install["upf"], {"locale": "en", "type_code": 2})
         self.assertEqual(install["process_hints"], ["fake", "old"])

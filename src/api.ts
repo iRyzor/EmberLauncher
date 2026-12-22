@@ -25,6 +25,8 @@ export function messageOf(error: unknown, fallback: string): Message {
 // What the engine reports for one installable game (`Snapshot.games[id]`).
 export type GameSnapshot = {
   version: number | null;
+  // The installed STOVE SDK; an untested one only shows a notice.
+  sdk?: { version: string | null; tested: boolean } | null;
   updates?: { published_version: number; update_available: boolean } | null;
   prepared: boolean;
   resumable_download?: { published_version: number } | null;

@@ -365,23 +365,6 @@ pub fn fresh(
     version: u64,
     receipt: &Value,
 ) -> Result<Value> {
-    fresh_checked(
-        i,
-        prepared,
-        raw,
-        version,
-        receipt,
-        &i.install.sdk_fresh_install,
-    )
-}
-pub(crate) fn fresh_checked(
-    i: &Installation,
-    prepared: &Path,
-    raw: &[u8],
-    version: u64,
-    receipt: &Value,
-    sdk_hash: &str,
-) -> Result<Value> {
     Installation::fresh_for(i.game, &i.root)?;
     processes::idle(i)?;
     require(
@@ -402,25 +385,6 @@ pub(crate) fn fresh_checked(
             .iter()
             .all(|x| files.contains(&manifest::folded(x))),
         "errors.transaction.missingBootFiles",
-    )?;
-    let sdk = receipt["staged"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| {
-            manifest::folded(x["path"].as_str().unwrap_or("")) == manifest::folded(&i.install.sdk)
-        })
-        .ok_or_else(|| Error::new("errors.transaction.missingSdk"))?;
-    let dir = fs::directory(prepared, false)?;
-    let mut file = fs::open(
-        &dir,
-        sdk["staged_file"].as_str().unwrap_or(""),
-        false,
-        false,
-    )?;
-    require(
-        fs::hash(&mut file, false)? == sdk_hash,
-        "errors.transaction.publishedSdkNeedsProfile",
     )?;
     let parent = i.game_dir().parent().unwrap().to_owned();
     let parent_dir = fs::directory(&parent, true)?;

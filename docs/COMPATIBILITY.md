@@ -23,7 +23,7 @@ New source changes are not included in an existing release unless new artifacts 
 - Only Chaos Zero Nightmare has tested install and launch support. Epic Seven is experimental: it installs and launches in our tests, but it uses the XIGNCODE3 anti-cheat, which could stop working under Wine or flag accounts.
 - Restoring a remembered session has automated tests, but real account restoration in Ember and prolonged sessions need further validation.
 - A Linux Secret Service, macOS Keychain or Windows Credential Manager is needed for remembered credentials. A storage failure leaves the current session in memory and displays a notice.
-- STOVE protocol or game SDK changes may require an Ember update.
+- A changed STOVE SDK does not block updating, installing or launching; Ember shows a notice until it has connected once. STOVE protocol or SDK changes may still require an Ember update if the connection fails.
 - An automatic country cannot be determined from a language without a territory or from a UTC offset alone. If the system has neither a recognized timezone nor a regional territory, check its regional settings.
 - New game updates and platform combinations should be reported with their exact version and environment.
 

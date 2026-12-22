@@ -1,6 +1,7 @@
 //! Compiled-in game catalog (`games/catalog.json`). It is the only source of per-game
-//! data: every allowlist (CDN host, manifest path, SDK hashes, news boards) derives
-//! from it. It is embedded at build time and never read from disk at runtime.
+//! data: every allowlist (CDN host, manifest path, news boards) derives from it. SDK
+//! hashes are informational only. It is embedded at build time and never read from disk
+//! at runtime.
 use crate::{Error, Result};
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::OnceLock};
@@ -92,8 +93,10 @@ pub struct Install {
     pub sdk: String,
     pub boot_files: Vec<String>,
     pub cdn: String,
-    pub sdk_fresh_install: String,
-    pub sdk_supported: Vec<String>,
+    /// SDK hashes seen to work in a real launch. Informational: it never gates
+    /// updating, installing or launching.
+    #[serde(default)]
+    pub sdk_tested: Vec<String>,
     pub process_hints: Vec<String>,
     pub upf: Upf,
     pub manifest_format: ManifestFormat,
@@ -105,8 +108,8 @@ pub struct Install {
     pub dependencies: Vec<Dependency>,
 }
 impl Install {
-    pub fn sdk_supported(&self, hash: &str) -> bool {
-        self.sdk_supported.iter().any(|h| h == hash)
+    pub fn sdk_tested(&self, hash: &str) -> bool {
+        self.sdk_tested.iter().any(|h| h == hash)
     }
     /// The loader arguments as Windows paths.
     pub fn windows_launch_args(&self) -> Vec<String> {
@@ -272,9 +275,7 @@ mod tests {
                 assert!(folder(&i.folder));
                 assert!(relative(&i.loader) && relative(&i.sdk));
                 assert!(hostname(&i.cdn));
-                assert!(sha256(&i.sdk_fresh_install));
-                assert!(i.sdk_supported.iter().all(|h| sha256(h)));
-                assert!(i.sdk_supported(&i.sdk_fresh_install));
+                assert!(i.sdk_tested.iter().all(|h| sha256(h)));
                 assert!(i
                     .boot_files
                     .iter()

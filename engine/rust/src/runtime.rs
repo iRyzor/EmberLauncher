@@ -333,11 +333,9 @@ pub fn require_runtime(i: &Installation, runner: &Runner, helper: &Path) -> Resu
     for dependency in &i.install.dependencies {
         match dependency {
             Dependency::Webview2 => {
-                let ready = if i.webview2_loader().is_file() {
-                    probe(i, runner, helper).is_some()
-                } else {
-                    files(i)
-                };
+                // A probe that cannot use a changed SDK folder must not block a game
+                // whose runtime files are installed.
+                let ready = probe(i, runner, helper).is_some() || files(i);
                 require(ready, "errors.runtime.webview2NotDetected")?;
             }
         }
@@ -517,7 +515,7 @@ fn prepare_webview2(
         None
     };
     require(
-        if has_sdk { version.is_some() } else { files(i) },
+        version.is_some() || files(i),
         "errors.runtime.webview2StillMissing",
     )?;
     Ok(

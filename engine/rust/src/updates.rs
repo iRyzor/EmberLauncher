@@ -1,15 +1,16 @@
 use crate::{
-    fs, games::Game, install::Installation, manifest, processes, require, transaction, Error,
+    fs, games::Game, install::Installation, manifest, processes, require, sdk, transaction, Error,
     Result,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::path::Path;
 pub fn installed(game: &Game, i: Option<&Installation>) -> Result<Value> {
-    let mut value = json!({"game_id":game.stove_id,"distribution_version":null,"tracked_files":null,"tracked_bytes":null,"remote_checked":false,"update_available":null});
+    let mut value = json!({"game_id":game.stove_id,"distribution_version":null,"tracked_files":null,"tracked_bytes":null,"remote_checked":false,"update_available":null,"sdk":null});
     let Some(i) = i else {
         return Ok(value);
     };
+    value["sdk"] = sdk::status(i);
     let folder = i.game_dir().join("combinedata_manifest");
     let upf = folder.join(format!("GameManifest_{}.upf", i.game.stove_id));
     if upf.is_file() {
@@ -79,27 +80,6 @@ pub fn apply(i: &Installation, folder: &Path) -> Result<Value> {
     let receipt = fs::json(&folder.join("prepared.json"))?;
     let raw = fs::read(&folder.join("manifest.json"), manifest::LIMIT)?;
     let version = summary["published_version"].as_u64().unwrap();
-    for item in receipt["staged"]
-        .as_array()
-        .ok_or_else(|| Error::new("errors.updates.invalidPreparation"))?
-    {
-        if manifest::folded(item["path"].as_str().unwrap_or("")) == manifest::folded(&i.install.sdk)
-        {
-            let dir = fs::directory(folder, false)?;
-            let mut sdk = fs::open(
-                &dir,
-                item["staged_file"]
-                    .as_str()
-                    .ok_or_else(|| Error::new("errors.launch.invalidSdk"))?,
-                false,
-                false,
-            )?;
-            require(
-                i.install.sdk_supported(&fs::hash(&mut sdk, false)?),
-                "errors.updates.sdkChangeNeedsValidation",
-            )?;
-        }
-    }
     if receipt["fresh_install"] == true {
         return transaction::fresh(i, folder, &raw, version, &receipt);
     }

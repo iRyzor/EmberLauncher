@@ -448,7 +448,7 @@ def derive_install(manifest, records, host, stove_id, existing, folder, sdk_sha2
         if p.casefold() not in files:
             notes.append(f"execution names {p} but the manifest has no file record for it")
     boot_files = []
-    for p in [sdk["path"], loader, *launch_args]:
+    for p in [loader, *launch_args]:
         if p.lower() not in boot_files:
             boot_files.append(p.lower())
     anticheat = detect_anticheat(records, boot_files)
@@ -463,9 +463,9 @@ def derive_install(manifest, records, host, stove_id, existing, folder, sdk_sha2
     if "webview2" in dependencies and not webview:
         notes.append("webview2 kept from the existing entry; this manifest has no WebView2Loader.dll file record")
     new_hash = sdk_sha256_for(sdk)
-    supported = list(old.get("sdk_supported", []))
-    if new_hash not in supported:
-        supported.append(new_hash)
+    tested = list(old.get("sdk_tested", []))
+    if new_hash not in tested:
+        tested.append(new_hash)
     hints = process_hints(loader, folder)
     for h in old.get("process_hints", []):
         if h not in hints:
@@ -476,8 +476,7 @@ def derive_install(manifest, records, host, stove_id, existing, folder, sdk_sha2
         "sdk": sdk["path"],
         "boot_files": boot_files,
         "cdn": host,
-        "sdk_fresh_install": new_hash,
-        "sdk_supported": supported,
+        "sdk_tested": tested,
         "process_hints": hints,
         "upf": old.get("upf") or {"locale": "kr", "type_code": 1},
         "manifest_format": "dpms-v1",
@@ -631,14 +630,12 @@ def checklist(entry, news, runtimes, notes, existing, missing_locale):
     if install:
         if entry.get("experimental"):
             items.append(f"game is marked experimental (anti-cheat {install['anticheat']}); untested on Linux until someone launches it")
-        items.append(f"SDK {install['sdk']} hash {install['sdk_fresh_install'][:12]}... needs a real launch test before it is trusted")
+        items.append(f"SDK {install['sdk']} hash {install['sdk_tested'][-1][:12]}... is informational only; keep it in sdk_tested only after a real launch test")
         items.append(f"confirm the official install folder name ({install['folder']})")
         items.append(f"upf defaults {json.dumps(install['upf'])} were copied, not verified for this game")
         items.append(f"dependencies: {install['dependencies']}")
         if runtimes:
             items.append(f"manifest requires {runtimes}; the launcher does not install VC++/DirectX/.NET itself")
-        if len(install["sdk_supported"]) == 1:
-            items.append("sdk_supported holds only the hash seen now; vet older/newer SDK builds separately")
     else:
         items.append("no install section (news only); re-run with --install to add it")
     items.extend(notes)
@@ -696,8 +693,9 @@ def run(args, log=print):
             return sdk_hash(packed, item)
 
         install, runtimes, notes = derive_install(manifest, records, host, stove_id, old_install, folder, fetch_sdk)
-        if old_install.get("sdk_fresh_install") and old_install["sdk_fresh_install"] != install["sdk_fresh_install"]:
-            notes.append(f"sdk_fresh_install changes from {old_install['sdk_fresh_install'][:12]}... to {install['sdk_fresh_install'][:12]}... (version {version})")
+        added = [h for h in install["sdk_tested"] if h not in old_install.get("sdk_tested", [])]
+        if old_install.get("sdk_tested") and added:
+            notes.append(f"SDK changed: {added[0][:12]}... is new in sdk_tested (version {version}); launch-test it before committing")
         if old_install.get("anticheat") and old_install["anticheat"] != install["anticheat"]:
             notes.append(f"anticheat differs from the existing entry ({old_install['anticheat']})")
     entry = build_entry(existing, game_id, stove_id, title, news, install,

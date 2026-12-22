@@ -796,6 +796,11 @@ function App() {
                           <span className="hero-foot-divider" />{" "}
                           {t("common.version")} {version}
                         </div>
+                        {gs.game_installed && gs.sdk && !gs.sdk.tested && (
+                          <p className="setup-note" role="status">
+                            {t("library.sdkUntested")}
+                          </p>
+                        )}
                       </>
                     )}
                   </div>
@@ -989,6 +994,11 @@ function App() {
                         })
                       : t("updates.connectToCheckPublished")}
                   </p>
+                  {gs.game_installed && gs.sdk && !gs.sdk.tested && (
+                    <p className="setup-note" role="status">
+                      {t("library.sdkUntested")}
+                    </p>
+                  )}
                   <div className="update-actions">
                     <button
                       className="primary"

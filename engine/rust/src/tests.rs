@@ -351,30 +351,14 @@ fn fresh_install_off_tree_complete_metadata() {
     ] {
         fs::atomic(&f.work.join(p), data).unwrap();
     }
-    let result = transaction::fresh_checked(
-        &f.i,
-        &f.work,
-        &raw,
-        55,
-        &receipt,
-        &fs::sha(b"synthetic-sdk"),
-    )
-    .unwrap();
+    let result = transaction::fresh(&f.i, &f.work, &raw, 55, &receipt).unwrap();
     assert_eq!(result["verified_files"], 3);
     assert_eq!(
         updates::installed(f.i.game, Some(&f.i)).unwrap()["distribution_version"],
         55
     );
     assert!(f.i.executable().is_ok());
-    assert!(transaction::fresh_checked(
-        &f.i,
-        &f.work,
-        &raw,
-        55,
-        &receipt,
-        &fs::sha(b"synthetic-sdk")
-    )
-    .is_err());
+    assert!(transaction::fresh(&f.i, &f.work, &raw, 55, &receipt).is_err());
 }
 #[test]
 fn prefix_lock_prevents_second_writer() {
@@ -1151,16 +1135,14 @@ fn synthetic(extra: &str) -> &'static games::Game {
     Box::leak(Box::new(games::parse(&text).unwrap().games.remove(0)))
 }
 const SYNTHETIC_INSTALL: &str = r#","install":{"folder":"SyntheticGame","loader":"bin/loader.exe","sdk":"bin/Sdk.dll",
-    "boot_files":["bin/sdk.dll","bin/loader.exe"],"cdn":"synthetic-dl.example.com",
-    "sdk_fresh_install":"1111111111111111111111111111111111111111111111111111111111111111",
-    "sdk_supported":["1111111111111111111111111111111111111111111111111111111111111111"],
+    "boot_files":["bin/loader.exe"],"cdn":"synthetic-dl.example.com",
+    "sdk_tested":["1111111111111111111111111111111111111111111111111111111111111111"],
     "process_hints":["syntheticgame"],"upf":{"locale":"en","type_code":2},
     "manifest_format":"dpms-v1","launch":"stove-loader","launch_args":["bin/loader.exe"],"anticheat":"stove-shield","dependencies":[]}"#;
 /// Shaped like Epic Seven: loader, SDK and game executable at the game root, XIGNCODE3.
 const EPIC_SHAPED_INSTALL: &str = r#","experimental":true,"install":{"folder":"EpicShaped","loader":"ucldr_epic_loader_x64.exe","sdk":"BaseSDK.dll",
-    "boot_files":["basesdk.dll","ucldr_epic_loader_x64.exe","epicseven.exe"],"cdn":"epic-dl.example.com",
-    "sdk_fresh_install":"1111111111111111111111111111111111111111111111111111111111111111",
-    "sdk_supported":["1111111111111111111111111111111111111111111111111111111111111111"],
+    "boot_files":["ucldr_epic_loader_x64.exe","epicseven.exe"],"cdn":"epic-dl.example.com",
+    "sdk_tested":["1111111111111111111111111111111111111111111111111111111111111111"],
     "process_hints":["EpicSeven"],"upf":{"locale":"kr","type_code":1},
     "manifest_format":"dpms-v1","launch":"stove-loader","launch_args":["EpicSeven.exe"],"anticheat":"xigncode3","dependencies":["webview2"]}"#;
 
@@ -1221,11 +1203,11 @@ fn a_second_game_gets_its_own_paths_hosts_and_identity() {
             .unwrap()
             .starts_with("https://synthetic-dl.example.com/game/dpms_STOVE_SYNTHETIC/")
     );
-    assert!(game.install().unwrap().sdk_supported(&"1".repeat(64)));
+    assert!(game.install().unwrap().sdk_tested(&"1".repeat(64)));
     assert!(!game
         .install()
         .unwrap()
-        .sdk_supported(&czn().install.as_ref().unwrap().sdk_fresh_install));
+        .sdk_tested(&czn().install.as_ref().unwrap().sdk_tested[0]));
 }
 
 // ---- Multiple games on one root ----
@@ -1806,9 +1788,7 @@ fn root_level_game_passes_the_fresh_install_boot_file_check() {
     ] {
         fs::atomic(&f.work.join(p), data).unwrap();
     }
-    let result =
-        transaction::fresh_checked(&i, &f.work, &raw, 55, &receipt, &fs::sha(b"synthetic-sdk"))
-            .unwrap();
+    let result = transaction::fresh(&i, &f.work, &raw, 55, &receipt).unwrap();
     assert_eq!(result["verified_files"], 3);
     assert!(i.executable().is_ok());
     assert!(i.game_dir().join("EpicSeven.exe").is_file());
@@ -1855,4 +1835,81 @@ fn experimental_games_need_explicit_acceptance_for_launch_and_install() {
     let state = engine::Engine::dispatch(&shared, "launch", &ctx());
     assert_ne!(error_key(&state), refused);
     *install::TEST_LOCATION.lock().unwrap() = None;
+}
+
+// ---- A changed STOVE SDK never blocks updating or installing ----
+
+#[test]
+fn an_update_that_changes_the_sdk_to_an_unknown_one_applies() {
+    let f = fixture();
+    metadata(&f);
+    let sdk = &czn().install.as_ref().unwrap().sdk;
+    let data = b"a newer sdk";
+    let raw = manifest_raw(vec![record(sdk, data, b"packed")], data.len() as u64, 6);
+    let mut receipt = manifest::plan(czn(), &f.i.game_dir(), &raw, 55).unwrap();
+    receipt["distribution_version"] = json!(54);
+    receipt["published_version"] = json!(55);
+    receipt["staged"] = json!([{ "path":sdk,"staged_file":"sdk"}]);
+    receipt["manifest_sha256"] = json!(fs::sha(&raw));
+    fs::atomic(&f.work.join("sdk"), data).unwrap();
+    fs::atomic(&f.work.join("manifest.json"), &raw).unwrap();
+    fs::atomic_json(&f.work.join("prepared.json"), &receipt).unwrap();
+    let result = updates::apply(&f.i, &f.work).unwrap();
+    assert_eq!(result["version"], 55);
+    assert_eq!(std::fs::read(f.i.game_dir().join(sdk)).unwrap(), data);
+}
+
+#[test]
+fn a_fresh_install_without_any_sdk_record_succeeds() {
+    let f = fixture();
+    std::fs::remove_dir_all(f.i.game_dir()).unwrap();
+    let install = czn().install.as_ref().unwrap();
+    let records = vec![
+        "0|D|/bin".to_string(),
+        record(&install.loader, b"loader", b"packed"),
+        record("bin/ssr-stove-shield.exe", b"shield", b"packed").replacen("1|", "2|", 1),
+    ];
+    let raw = manifest_raw(records, 12, 12);
+    let empty = tempfile::tempdir().unwrap();
+    let mut receipt = manifest::plan(czn(), empty.path(), &raw, 55).unwrap();
+    receipt["distribution_version"] = json!(0);
+    receipt["published_version"] = json!(55);
+    receipt["installation_root"] = json!(f.i.game_dir());
+    receipt["staged"] = json!([{ "path":install.loader,"staged_file":"loader"},{"path":"bin/ssr-stove-shield.exe","staged_file":"shield"}]);
+    fs::atomic(&f.work.join("loader"), b"loader").unwrap();
+    fs::atomic(&f.work.join("shield"), b"shield").unwrap();
+    let result = transaction::fresh(&f.i, &f.work, &raw, 55, &receipt).unwrap();
+    assert_eq!(result["verified_files"], 2);
+}
+
+#[test]
+fn sdk_status_reports_tested_from_the_catalog_or_a_local_confirmation() {
+    let f = fixture();
+    let known = fs::sha(b"known sdk");
+    let game = synthetic(&SYNTHETIC_INSTALL.replace(&"1".repeat(64), &known));
+    let i = install::Installation::discover_for(game, &f.i.root).unwrap();
+    let path = i.game_dir().join("bin/Sdk.dll");
+    let confirmations = f.temp.path().join("private/sdk-confirmed.json");
+    let inspect = || sdk::inspect_at(&i, &confirmations);
+    assert!(inspect().is_none());
+    assert!(sdk::status(&i).is_null());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"known sdk").unwrap();
+    assert!(inspect().unwrap().tested);
+
+    std::fs::write(&path, b"changed sdk").unwrap();
+    let changed = inspect().unwrap();
+    assert!(!changed.tested && changed.version.is_none());
+    assert_eq!(changed.label(), &changed.hash[..8]);
+    for corrupt in ["not json", "[1]", r#"{"games":{"synthetic":5}}"#] {
+        fs::atomic(&confirmations, corrupt.as_bytes()).unwrap();
+        assert!(!inspect().unwrap().tested, "{corrupt}");
+        sdk::confirm_at(&confirmations, &i, &changed.hash).unwrap();
+        assert!(inspect().unwrap().tested, "{corrupt}");
+    }
+    sdk::confirm_at(&confirmations, &i, &changed.hash).unwrap();
+    assert_eq!(
+        fs::json(&confirmations).unwrap(),
+        json!({"games":{"synthetic":[changed.hash]}})
+    );
 }

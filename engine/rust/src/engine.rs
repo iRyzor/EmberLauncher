@@ -366,6 +366,12 @@ impl Engine {
                     running = true;
                 }
             }
+            // Before a finished launcher is dropped, so a confirmation is not lost.
+            if g.launcher.as_ref().is_some_and(Launcher::sdk_confirmed)
+                && g.local["sdk"].is_object()
+            {
+                g.local["sdk"]["tested"] = json!(true);
+            }
             if finished && g.launcher.is_some() {
                 g.launcher.take();
                 g.tracker = None;
@@ -402,6 +408,7 @@ impl Engine {
                 id.to_string(),
                 json!({
                     "version":g.local["distribution_version"],
+                    "sdk":g.local["sdk"],
                     "updates":g.updates,
                     "prepared":g.prepared.is_some(),
                     "resumable_download":download::pending(i,&self.staging),
