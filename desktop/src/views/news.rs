@@ -40,7 +40,8 @@ impl Slot {
             Some(r) if r.error.is_some() || r.news.as_ref().is_some_and(|n| n.partial) => 60,
             Some(_) => 15 * 60,
         };
-        self.next = Some(Instant::now() + Duration::from_secs(wait));
+        // A refresh pressed meanwhile is sent at once.
+        self.next = (!self.refresh).then(|| Instant::now() + Duration::from_secs(wait));
         if let Some(mut response) = response {
             // A reply without content keeps what is already on screen.
             if response.news.is_none() {
@@ -260,6 +261,12 @@ impl Ember {
         }
     }
 
+    /// Lets go of what only the open reader needed.
+    pub fn close_article(&mut self) {
+        self.news.article = None;
+        self.bitmaps.release_pictures();
+    }
+
     pub fn open_article(
         &mut self,
         game: &str,
@@ -267,6 +274,7 @@ impl Ember {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.bitmaps.release_pictures();
         self.news.article = Some(Open {
             game: game.into(),
             id,
@@ -608,11 +616,19 @@ impl Ember {
         let open = self.news.article.as_ref().filter(|a| a.id == id);
         let html = open.and_then(|a| a.clean.as_ref()).map(|c| c.html.clone());
         let failure = open.and_then(|a| a.slot.response.error.clone());
-        let images: Arc<HashMap<String, PathBuf>> = Arc::new(
-            open.and_then(|a| a.clean.as_ref())
+        let files: Vec<(String, PathBuf)> = open
+            .and_then(|a| a.clean.as_ref())
+            .into_iter()
+            .flat_map(|c| &c.images)
+            .filter_map(|u| Some((u.clone(), self.image_path(u)?)))
+            .collect();
+        let images: Arc<HashMap<String, Arc<RenderImage>>> = Arc::new(
+            files
                 .into_iter()
-                .flat_map(|c| &c.images)
-                .filter_map(|u| Some((u.clone(), self.image_path(u)?)))
+                .filter_map(|(url, path)| {
+                    let picture = self.bitmaps.picture(&path, cx, |this| &mut this.bitmaps)?;
+                    Some((url, picture))
+                })
                 .collect(),
         );
         let banner = item
@@ -663,8 +679,8 @@ impl Ember {
         let content = match html {
             Some(html) => TextView::html(("article", id as usize), html)
                 .image_source(move |uri| match images.get(uri.as_ref()) {
-                    Some(path) => ImageSource::from(path.clone()),
-                    // Not downloaded yet; never fetched from the document URL.
+                    Some(picture) => ImageSource::Render(picture.clone()),
+                    // Not ready yet; never fetched from the document URL.
                     None => ImageSource::Custom(Arc::new(|_, _| None)),
                 })
                 .on_link_click(|url, _, _, _| {

@@ -94,6 +94,11 @@ impl Snapshot {
         self.job.as_ref().filter(|j| j.running)
     }
 
+    /// The running job that controls wait for; automatic ones give way.
+    pub fn user_job(&self) -> Option<&Job> {
+        self.job_running().filter(|j| !j.automatic)
+    }
+
     pub fn any_active(&self) -> bool {
         self.games
             .values()
@@ -184,6 +189,8 @@ pub struct StopResult {
 #[serde(default)]
 pub struct Stop {
     #[serde(deserialize_with = "nd")]
+    pub kind: String,
+    #[serde(deserialize_with = "nd")]
     pub running: bool,
     pub error: Option<Msg>,
     pub result: Option<StopResult>,
@@ -209,6 +216,11 @@ pub struct GameState {
     #[serde(deserialize_with = "nd")]
     pub prepared: bool,
     pub resumable_download: Option<Resumable>,
+    /// The interrupted download was a repair and resumes as one.
+    #[serde(deserialize_with = "nd")]
+    pub resumable_repair: bool,
+    /// Absent from an older engine, see `repairable`.
+    pub repairable: Option<bool>,
     #[serde(deserialize_with = "nd")]
     pub recovery_needed: bool,
     pub prepared_summary: Option<PreparedSummary>,
@@ -239,6 +251,13 @@ impl GameState {
 
     pub fn update_available(&self) -> bool {
         self.updates.as_ref().is_some_and(|u| u.update_available)
+    }
+
+    /// Whether missing or damaged files can be downloaded again.
+    pub fn repairable(&self) -> bool {
+        self.repairable.unwrap_or(
+            self.version.is_some() && self.game_directory.is_some() && !self.fresh_destination,
+        )
     }
 }
 
@@ -296,6 +315,18 @@ impl Job {
 
     pub fn result_number(&self, name: &str) -> Option<u64> {
         self.result.as_ref().and_then(|r| r[name].as_u64())
+    }
+
+    /// Transfer figures, only while something is being downloaded.
+    pub fn download_progress(&self) -> Option<&Progress> {
+        self.progress
+            .as_ref()
+            .filter(|_| self.kind != "update" || self.step == "download")
+    }
+
+    /// The download is over and its files are being put in place.
+    pub fn finishing(&self) -> bool {
+        self.kind == "update" && matches!(self.step.as_str(), "apply" | "launch")
     }
 
     /// Only check and download can be cancelled.

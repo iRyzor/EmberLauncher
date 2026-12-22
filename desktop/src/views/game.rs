@@ -3,7 +3,7 @@
 use super::{on, widgets::*};
 use crate::{
     app::{Ember, Overlay, Page},
-    model::{GameState, Job, Primary, catalog, primary},
+    model::{GameState, Job, Primary, catalog, offers_plain, primary},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -54,18 +54,33 @@ impl Ember {
     pub fn primary_button(&mut self, id: &str, large: bool, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.lang;
         let height = if large { 52. } else { 46. };
+        if self.pending.as_ref().is_some_and(|p| p.id == id) {
+            return button(
+                SharedString::from(format!("queued-{id}")),
+                "x",
+                lang.t("play.queued"),
+                Kind::Plain,
+                height,
+            )
+            .on_click(on(cx, |this, _, cx| {
+                this.pending = None;
+                cx.notify();
+            }))
+            .into_any_element();
+        }
         let (state, enabled) = primary(&self.snap, id, self.loaded, self.sync.busy());
         let (icon, key, kind) = match state {
             Primary::NewsOnly => return div().into_any_element(),
             Primary::Loading => ("refresh-cw", "common.loading", Kind::Plain),
             Primary::Install => ("download", "install.installGame", Kind::Main),
             Primary::ContinueInstall => ("download", "play.continueInstall", Kind::Main),
+            Primary::Repair => ("wrench", "play.repair", Kind::Main),
             Primary::ConnectAndPlay => ("scan-line", "play.connectAndPlay", Kind::Main),
             Primary::UpdateAndPlay => ("download", "play.updateAndPlay", Kind::Main),
             Primary::Play if large => ("play", "library.playNow", Kind::Main),
             Primary::Play => ("play", "play.playShort", Kind::Main),
             Primary::Preparing => ("refresh-cw", "common.preparing", Kind::Plain),
-            Primary::Starting => ("refresh-cw", "library.starting", Kind::Plain),
+            Primary::Starting => ("square", "library.starting", Kind::Plain),
             Primary::CloseGame => ("square", "library.closeGame", Kind::Plain),
             Primary::Closing => ("square", "common.closing", Kind::Plain),
             Primary::Recover => ("refresh-cw", "updates.recoverInstall", Kind::Main),
@@ -83,7 +98,7 @@ impl Ember {
             height,
         )
         .on_click(on(cx, move |this, window, cx| {
-            if state == Primary::CloseGame {
+            if matches!(state, Primary::CloseGame | Primary::Starting) {
                 this.game_call("stop_game", &game, window, cx)
             } else {
                 this.play(&game, window, cx)
@@ -96,7 +111,8 @@ impl Ember {
         let Some(job) = self.snap.job.clone() else {
             return div().into_any_element();
         };
-        let fraction = job.progress.as_ref().map(|p| p.fraction());
+        let fraction = job.download_progress().map(|p| p.fraction());
+        let filled = if job.finishing() { 1. } else { 0. };
         let percent = fraction
             .map(|f| format!("{:.0} %", f * 100.))
             .unwrap_or_default();
@@ -128,7 +144,7 @@ impl Ember {
                             .child(strong(self.step_text(&job), 13., TXT).min_w_0().truncate())
                             .child(txt(percent, 13., SUB)),
                     )
-                    .child(bar(fraction.unwrap_or(0.), 5.)),
+                    .child(bar(fraction.unwrap_or(filled), 5.)),
             )
             .children(cancel)
             .into_any_element()
@@ -168,7 +184,7 @@ impl Ember {
             if job.automatic && job.kind == "prepare" {
                 return ("download", lang.t("play.backgroundDownload"));
             }
-            if let Some(p) = job.progress.as_ref().filter(|p| p.phase == "download") {
+            if let Some(p) = job.download_progress().filter(|p| p.phase == "download") {
                 let line = lang.tf(
                     "play.transfer",
                     &[
@@ -179,6 +195,9 @@ impl Ember {
                 );
                 return ("download", line);
             }
+        }
+        if !game.game_installed && !game.recovery_needed && game.repairable() {
+            return ("circle-alert", lang.t("play.filesMissing"));
         }
         if !game.game_installed {
             let text = match &game.resumable_download {
@@ -234,6 +253,15 @@ impl Ember {
 
     fn stats(&self, game: &GameState) -> Div {
         let lang = self.lang;
+        // Nothing to count until it has been played here.
+        let never = game.playtime.total_seconds == 0 && game.playtime.last_played_at.is_none();
+        let time = |seconds| {
+            if never {
+                "—".to_string()
+            } else {
+                lang.duration(seconds)
+            }
+        };
         let stat = |icon: &str, label: String, value: String| {
             div()
                 .flex_1()
@@ -259,7 +287,7 @@ impl Ember {
                 stat(
                     "clock-3",
                     lang.t("play.playtime"),
-                    lang.duration(game.playtime.total_seconds),
+                    time(game.playtime.total_seconds),
                 )
                 .border_r_1()
                 .border_color(rgb(LINE)),
@@ -268,7 +296,7 @@ impl Ember {
                 stat(
                     "gauge",
                     lang.t("play.thisWeek"),
-                    lang.duration(game.playtime.week_seconds),
+                    time(game.playtime.week_seconds),
                 )
                 .border_r_1()
                 .border_color(rgb(LINE)),
@@ -299,6 +327,14 @@ impl Ember {
             .as_ref()
             .is_some_and(|g| g.game_installed && g.sdk.as_ref().is_some_and(|s| !s.tested));
         let (options_id, force_id) = (id.to_string(), id.to_string());
+        let plain =
+            (self.pending.is_none() && offers_plain(&self.snap, id, self.loaded)).then(|| {
+                let id = id.to_string();
+                link("play-plain", lang.t("play.withoutUpdating"))
+                    .on_click(on(cx, move |this, window, cx| {
+                        this.play_plain(&id, window, cx)
+                    }))
+            });
         let hero = div()
             .relative()
             .w_full()
@@ -420,7 +456,8 @@ impl Ember {
                             .items_center()
                             .gap(px(8.))
                             .child(ic(line_icon, 15., LIME))
-                            .child(txt(line, 13., 0xcfcad4).min_w_0().truncate()),
+                            .child(txt(line, 13., 0xcfcad4).min_w_0().truncate())
+                            .children(plain),
                     ),
             );
         let stats = state.as_ref().map(|g| self.stats(g));
@@ -459,7 +496,7 @@ impl Ember {
         Some(lang.tf(
             "play.lastPlayed",
             &[
-                ("date", &lang.date(at, false).to_lowercase()),
+                ("date", &lang.date_inline(at)),
                 ("total", &lang.duration(game.playtime.total_seconds)),
             ],
         ))

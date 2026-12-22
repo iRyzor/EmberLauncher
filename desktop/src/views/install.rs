@@ -3,7 +3,7 @@
 use super::{Select, on, widgets::*};
 use crate::{
     app::{Ember, Overlay},
-    model::{Call, GameState, catalog},
+    model::{Call, GameState, Step, catalog, wizard_step},
 };
 use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,19 +25,14 @@ pub struct Wizard {
     mode: Mode,
     /// Choosing a location again although one is already set.
     pub relocate: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Step {
-    Location,
-    Connect,
-    Install,
-    Done,
+    /// A location was prepared in this wizard; it is not asked for again.
+    pub prepared: bool,
 }
 
 impl Ember {
     pub fn open_wizard(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.wizard.mode = Mode::New;
+        self.wizard.prepared = false;
         let suggested = self.snap.suggested_prefix.clone().unwrap_or_default();
         let runner = self
             .snap
@@ -54,22 +49,6 @@ impl Ember {
         self.inputs
             .wizard_env
             .update(cx, |s, cx| s.set_value(env, window, cx));
-    }
-
-    fn step_of(&self, game: &GameState) -> Step {
-        let destination =
-            game.fresh_destination || game.prepared || game.resumable_download.is_some();
-        if self.wizard.relocate {
-            Step::Location
-        } else if game.game_installed {
-            Step::Done
-        } else if !destination {
-            Step::Location
-        } else if !self.snap.connected {
-            Step::Connect
-        } else {
-            Step::Install
-        }
     }
 
     /// The system folder picker; the path can always be typed instead.
@@ -93,14 +72,13 @@ impl Ember {
                     if let Some(path) = paths.first().and_then(|p| p.to_str()) {
                         set(&target, path.into(), window, cx);
                         if smilegate {
-                            let root = format!("{}/drive_c/Smilegate", path.trim_end_matches('/'));
-                            set(&this.inputs.wizard_root, root, window, cx);
+                            this.derive_root(window, cx);
                         }
                     }
                 }
                 Ok(Ok(None)) => {}
                 _ => {
-                    this.error = Some(crate::model::Msg::new("errors.folderPicker.failed"));
+                    this.show_error(crate::model::Msg::new("errors.folderPicker.failed"));
                     cx.notify();
                 }
             });
@@ -171,7 +149,7 @@ impl Ember {
     fn location_step(&mut self, id: &str, cx: &mut Context<Self>) -> Div {
         let lang = self.lang;
         let native = self.snap.native_game;
-        let has_prefix = self.snap.runtime_prefix.is_some() && !native;
+        let has_prefix = self.snap.runtime_prefix.is_some();
         let mut modes = vec![(
             Mode::New,
             lang.t(if native {
@@ -180,7 +158,8 @@ impl Ember {
                 "install.modeNewPrefix"
             }),
         )];
-        if has_prefix {
+        // On Windows a new folder needs no existing prefix.
+        if native || has_prefix {
             modes.push((Mode::Folder, lang.t("install.installInNewFolder")));
         }
         modes.push((Mode::Existing, lang.t("install.alreadyInstalled")));
@@ -284,25 +263,27 @@ impl Ember {
             Mode::New => &self.inputs.location,
             _ => &self.inputs.wizard_root,
         };
-        let ready = !path.read(cx).value().trim().is_empty()
-            && !self.sync.busy()
-            && self.snap.job_running().is_none()
-            && !self.snap.any_active();
+        let refusal = self.refusal(
+            self.snap.any_active(),
+            "errors.install.closeGameBeforeChangeInstall",
+        );
+        let ready = !path.read(cx).value().trim().is_empty() && refusal.is_none();
         let label = lang.t(match mode {
             Mode::New => "install.prepareInstall",
             Mode::Folder => "install.selectNewDestination",
             Mode::Existing => "install.useInstallation",
         });
         let id = id.to_string();
-        body.child(div().flex().justify_end().child(if ready {
-            button("wizard-next", "arrow-right", label, Kind::Main, 40.)
-                .on_click(on(cx, move |this, window, cx| {
-                    this.submit_location(&id, window, cx)
-                }))
-                .into_any_element()
-        } else {
-            disabled("arrow-right", label, Kind::Main, 40.).into_any_element()
-        }))
+        body.children(refusal.map(|r| txt(r, 12., DIM)))
+            .child(div().flex().justify_end().child(if ready {
+                button("wizard-next", "arrow-right", label, Kind::Main, 40.)
+                    .on_click(on(cx, move |this, window, cx| {
+                        this.submit_location(&id, window, cx)
+                    }))
+                    .into_any_element()
+            } else {
+                disabled("arrow-right", label, Kind::Main, 40.).into_any_element()
+            }))
     }
 
     pub fn wizard_view(&mut self, id: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -315,11 +296,13 @@ impl Ember {
         let installing = job
             .as_ref()
             .filter(|j| j.game_id.as_deref() == Some(id) && !j.automatic);
-        let step = if preparing.is_some() {
-            Step::Location
-        } else {
-            self.step_of(&game)
-        };
+        let step = wizard_step(
+            &game,
+            self.snap.connected,
+            preparing.is_some(),
+            self.wizard.relocate,
+            self.wizard.prepared,
+        );
         let steps = [
             (Step::Location, "install.prepareLocation"),
             (Step::Connect, "auth.connectAccount"),
@@ -479,7 +462,12 @@ impl Ember {
             let progress = self.primary_button(id, true, cx);
             return body.child(progress);
         }
-        let free = !self.sync.busy() && self.snap.job_running().is_none();
+        let free = self.refusal(false, "").is_none();
+        let refused = self.refusal(
+            self.snap.any_active(),
+            "errors.processes.closeGameBeforeModify",
+        );
+        let repair = game.resumable_repair;
         let (install, deps) = (id.to_string(), id.to_string());
         body.child(
             div()
@@ -488,28 +476,28 @@ impl Ember {
                 .justify_end()
                 .items_center()
                 .gap(px(10.))
+                .children(refused.clone().map(|r| txt(r, 12., DIM)))
                 .child(
                     link("wizard-change", lang.t("install.changeLocation")).on_click(on(
                         cx,
                         |this, _, cx| {
                             this.wizard.relocate = true;
+                            this.wizard.prepared = false;
                             cx.notify();
                         },
                     )),
                 )
-                .when(free && self.snap.runtime_prefix.is_some(), |s| {
-                    s.child(
-                        button(
-                            "wizard-deps",
-                            "wrench",
-                            lang.t("runtime.prepareDependencies"),
-                            Kind::Plain,
-                            40.,
-                        )
-                        .on_click(on(cx, move |this, window, cx| {
-                            this.game_call("prepare_dependencies", &deps, window, cx)
-                        })),
-                    )
+                .when(self.snap.runtime_prefix.is_some(), |s| {
+                    let label = lang.t("runtime.prepareDependencies");
+                    s.child(if refused.is_none() {
+                        button("wizard-deps", "wrench", label, Kind::Plain, 40.)
+                            .on_click(on(cx, move |this, window, cx| {
+                                this.game_call("prepare_dependencies", &deps, window, cx)
+                            }))
+                            .into_any_element()
+                    } else {
+                        disabled("wrench", label, Kind::Plain, 40.).into_any_element()
+                    })
                 })
                 .child(if free {
                     button(
@@ -522,7 +510,7 @@ impl Ember {
                     .on_click(on(cx, move |this, window, cx| {
                         let call = Call::game("update", &install)
                             .with("launch", false)
-                            .with("repair", false);
+                            .with("repair", repair);
                         this.overlay = Some(Overlay::Wizard(install.clone()));
                         this.perform(call, window, cx)
                     }))

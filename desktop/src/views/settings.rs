@@ -7,6 +7,7 @@ use crate::{
     model::{Call, catalog},
     shell::shortcut,
 };
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -164,19 +165,25 @@ impl Ember {
         )
     }
 
-    fn account_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn disconnect_refusal(&self) -> Option<String> {
+        self.refusal(
+            self.snap.any_active(),
+            "errors.session.closeGameBeforeDisconnect",
+        )
+    }
+
+    fn account_button(&self, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.lang;
         if self.snap.connected {
-            button(
-                "disconnect",
-                "log-out",
-                lang.t("settings.disconnect"),
-                Kind::Plain,
-                38.,
-            )
-            .on_click(on(cx, |this, window, cx| {
-                this.call("logout", json!({}), window, cx)
-            }))
+            let label = lang.t("settings.disconnect");
+            if self.disconnect_refusal().is_some() {
+                return disabled("log-out", label, Kind::Plain, 38.).into_any_element();
+            }
+            button("disconnect", "log-out", label, Kind::Plain, 38.)
+                .on_click(on(cx, |this, window, cx| {
+                    this.call("logout", json!({}), window, cx)
+                }))
+                .into_any_element()
         } else {
             button(
                 "connect",
@@ -186,6 +193,7 @@ impl Ember {
                 38.,
             )
             .on_click(on(cx, |this, window, cx| this.login(window, cx)))
+            .into_any_element()
         }
     }
 
@@ -193,61 +201,77 @@ impl Ember {
         let lang = self.lang;
         let connected = self.snap.connected;
         let remember = self.snap.remember_session;
+        let session = self.refusal(
+            self.snap.any_active(),
+            "errors.session.closeGameBeforeSwitch",
+        );
+        let explained = |detail: String, reason: &Option<String>| match reason {
+            Some(reason) => format!("{detail} {reason}").trim().to_string(),
+            None => detail,
+        };
         let mut rows = vec![row(
             lang.t("settings.rememberSession"),
-            if remember {
-                format!(
-                    "{} {}",
-                    lang.t("settings.vaultTokenNotice"),
-                    lang.t("settings.rememberHint")
-                )
-            } else {
-                lang.t("settings.memoryOnlyNotice")
-            },
-            self.remember_switch(cx),
+            explained(
+                if remember {
+                    format!(
+                        "{} {}",
+                        lang.t("settings.vaultTokenNotice"),
+                        lang.t("settings.rememberHint")
+                    )
+                } else {
+                    lang.t("settings.memoryOnlyNotice")
+                },
+                &session,
+            ),
+            self.remember_switch(cx).disabled(session.is_some()),
             false,
         )];
         if connected {
+            let busy = self.refusal(false, "");
+            let label = lang.t("settings.renewSession");
+            let renew = if busy.is_some() {
+                disabled("refresh-cw", label, Kind::Plain, 38.).into_any_element()
+            } else {
+                button("renew", "refresh-cw", label, Kind::Plain, 38.)
+                    .on_click(on(cx, |this, window, cx| {
+                        this.call("renew_session", json!({}), window, cx)
+                    }))
+                    .into_any_element()
+            };
             rows.push(row(
                 lang.t("settings.sessionRenewalTitle"),
-                lang.t("settings.renewDescription"),
-                button(
-                    "renew",
-                    "refresh-cw",
-                    lang.t("settings.renewSession"),
-                    Kind::Plain,
-                    38.,
-                )
-                .on_click(on(cx, |this, window, cx| {
-                    this.call("renew_session", json!({}), window, cx)
-                })),
+                explained(lang.t("settings.renewDescription"), &busy),
+                renew,
                 false,
             ));
         }
         if remember && !connected {
+            let label = lang.t("common.retry");
+            let restore = if session.is_some() {
+                disabled("refresh-cw", label, Kind::Plain, 38.).into_any_element()
+            } else {
+                button("restore", "refresh-cw", label, Kind::Plain, 38.)
+                    .on_click(on(cx, |this, window, cx| {
+                        this.call("restore_session", json!({"retry": true}), window, cx)
+                    }))
+                    .into_any_element()
+            };
             rows.push(row(
                 lang.t("settings.restoreSavedSession"),
-                "",
-                button(
-                    "restore",
-                    "refresh-cw",
-                    lang.t("common.retry"),
-                    Kind::Plain,
-                    38.,
-                )
-                .on_click(on(cx, |this, window, cx| {
-                    this.call("restore_session", json!({"retry": true}), window, cx)
-                })),
+                session.clone().unwrap_or_default(),
+                restore,
                 false,
             ));
         }
+        let state = lang.t(if connected {
+            "settings.sessionConnected"
+        } else {
+            "settings.accountNotConnected"
+        });
+        let refused = connected.then(|| self.disconnect_refusal()).flatten();
         rows.push(row(
             lang.t("account.stoveAccount"),
-            lang.t(if connected {
-                "settings.sessionConnected"
-            } else {
-                "settings.accountNotConnected"
-            }),
+            explained(state, &refused),
             self.account_button(cx),
             true,
         ));
@@ -332,7 +356,11 @@ impl Ember {
                     DIM,
                 ));
         }
-        let save = if self.snap.any_active() || self.snap.job_running().is_some() {
+        let refusal = self.refusal(
+            self.snap.any_active(),
+            "errors.settings.closeGameBeforePaths",
+        );
+        let save = if refusal.is_some() {
             disabled("circle-check", lang.t("settings.save"), Kind::Main, 40.).into_any_element()
         } else {
             button(
@@ -351,7 +379,14 @@ impl Ember {
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
-                .child(txt(lang.t("errors.settings.closeGameBeforePaths"), 12., DIM).flex_1())
+                .child(
+                    txt(
+                        refusal.unwrap_or_else(|| lang.t("errors.settings.closeGameBeforePaths")),
+                        12.,
+                        DIM,
+                    )
+                    .flex_1(),
+                )
                 .child(save),
         );
         div()
@@ -379,34 +414,42 @@ impl Ember {
             .map(|(id, g)| (id.clone(), g.game_directory.clone(), g.game_installed))
             .collect();
         let count = games.len();
+        let refusal = self.refusal(
+            self.snap.any_active(),
+            "errors.install.closeGameBeforeChangeInstall",
+        );
         let rows = games
             .into_iter()
             .enumerate()
             .map(|(i, (id, directory, installed))| {
                 let title = catalog::get(&id).map_or_else(|| id.clone(), |g| g.title.clone());
-                let detail = directory
+                let mut detail = directory
                     .filter(|_| installed)
                     .unwrap_or_else(|| lang.t("settings.gameNotInstalled"));
-                row(
-                    title,
-                    detail,
-                    button(
+                let label = lang.t(if installed {
+                    "install.installElsewhere"
+                } else {
+                    "install.installGame"
+                });
+                let control = match &refusal {
+                    Some(reason) => {
+                        detail = format!("{detail} · {reason}");
+                        disabled("folder-open", label, Kind::Plain, 36.).into_any_element()
+                    }
+                    None => button(
                         SharedString::from(format!("setup-{id}")),
                         "folder-open",
-                        lang.t(if installed {
-                            "install.installElsewhere"
-                        } else {
-                            "install.installGame"
-                        }),
+                        label,
                         Kind::Plain,
                         36.,
                     )
                     .on_click(on(cx, move |this, window, cx| {
                         this.wizard.relocate = true;
                         this.open(Overlay::Wizard(id.clone()), window, cx)
-                    })),
-                    i + 1 == count,
-                )
+                    }))
+                    .into_any_element(),
+                };
+                row(title, detail, control, i + 1 == count)
             })
             .collect();
         section(lang.t("settings.gameInstallation"), rows)
@@ -568,8 +611,9 @@ impl Ember {
             return self.sheet(480., div(), cx);
         };
         let title = catalog::get(id).map_or_else(|| id.into(), |g| g.title.clone());
-        let free = !self.sync.busy() && self.snap.job_running().is_none();
+        let free = !self.sync.busy() && self.snap.user_job().is_none();
         let active = game.game_running || game.game_starting || game.stopping();
+        let locked = self.refusal(active, "errors.settings.closeGameBeforePaths");
         let installed = game.game_installed;
         let mut groups = Vec::new();
 
@@ -584,57 +628,73 @@ impl Ember {
                 .find(|r| r.path == self.snap.runner)
                 .map_or_else(|| self.snap.runner.clone(), |r| r.name.clone());
             let game_id = id.to_string();
-            let select = self.select(
-                Select {
-                    id: "game-runner".into(),
-                    label: lang.t("options.runner"),
-                    choices,
-                    selected: current,
-                    width: 190.,
-                },
-                move |this, v, window, cx| {
-                    let runner = if v.is_empty() {
-                        serde_json::Value::Null
-                    } else {
-                        v.into()
-                    };
-                    this.overrides(&game_id, json!({"runner": runner}), window, cx)
-                },
-                cx,
-            );
+            let select = match &locked {
+                Some(_) => {
+                    let current = choices
+                        .iter()
+                        .find(|(v, _)| *v == current)
+                        .map_or_else(String::new, |(_, l)| l.clone());
+                    field(txt(current, 13., TXT).px(px(7.)).truncate())
+                        .w(px(190.))
+                        .flex_none()
+                        .opacity(0.45)
+                }
+                None => self.select(
+                    Select {
+                        id: "game-runner".into(),
+                        label: lang.t("options.runner"),
+                        choices,
+                        selected: current,
+                        width: 190.,
+                    },
+                    move |this, v, window, cx| {
+                        let runner = if v.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            v.into()
+                        };
+                        this.overrides(&game_id, json!({"runner": runner}), window, cx)
+                    },
+                    cx,
+                ),
+            };
             let own_env = game.env_override.is_some();
-            let edit = button(
-                "env-edit",
-                "terminal",
-                lang.t("options.edit"),
-                Kind::Plain,
-                36.,
-            )
-            .on_click(on(cx, |this, _, cx| {
-                this.env_editing = !this.env_editing;
-                cx.notify();
-            }));
+            let label = lang.t("options.edit");
+            let edit = if locked.is_some() {
+                disabled("terminal", label, Kind::Plain, 36.).into_any_element()
+            } else {
+                button("env-edit", "terminal", label, Kind::Plain, 36.)
+                    .on_click(on(cx, |this, _, cx| {
+                        this.env_editing = !this.env_editing;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            };
             let mut rows = vec![
                 row(
                     lang.t("options.runner"),
-                    lang.tf("options.defaultRunnerIs", &[("runner", &general)]),
+                    locked.clone().unwrap_or_else(|| {
+                        lang.tf("options.defaultRunnerIs", &[("runner", &general)])
+                    }),
                     select,
                     false,
                 )
                 .into_any_element(),
                 row(
                     lang.t("settings.envVariables"),
-                    lang.t(if own_env {
-                        "options.ownEnv"
-                    } else {
-                        "options.noOwnEnv"
+                    locked.clone().unwrap_or_else(|| {
+                        lang.t(if own_env {
+                            "options.ownEnv"
+                        } else {
+                            "options.noOwnEnv"
+                        })
                     }),
                     edit,
                     true,
                 )
                 .into_any_element(),
             ];
-            if self.env_editing {
+            if self.env_editing && locked.is_none() {
                 let (save, reset) = (id.to_string(), id.to_string());
                 rows.push(
                     div()
@@ -708,6 +768,18 @@ impl Ember {
         ));
 
         let ready = free && !active && installed;
+        let repairable = free && !active && game.repairable();
+        let in_use = self.refusal(active, "errors.processes.closeGameBeforeModify");
+        let shared_prefix = self.refusal(
+            self.snap.any_active(),
+            "errors.processes.closeGameBeforeModify",
+        );
+        let relocation = self.refusal(
+            self.snap.any_active(),
+            "errors.install.closeGameBeforeChangeInstall",
+        );
+        let hint =
+            |refusal: &Option<String>, key: &str| refusal.clone().unwrap_or_else(|| lang.t(key));
         let ids = || id.to_string();
         let (verify, repair, deps, folder, location) = (ids(), ids(), ids(), ids(), ids());
         let mut rows = vec![
@@ -715,7 +787,7 @@ impl Ember {
                 "verify",
                 "shield-check",
                 lang.t("options.verify"),
-                lang.t("options.verifyHint"),
+                hint(&in_use, "options.verifyHint"),
                 false,
                 false,
                 ready,
@@ -730,10 +802,10 @@ impl Ember {
                 "repair",
                 "wrench",
                 lang.t("options.repair"),
-                lang.t("options.repairHint"),
+                hint(&in_use, "options.repairHint"),
                 false,
                 false,
-                ready,
+                repairable,
                 move |this, window, cx| {
                     if !this.snap.connected {
                         this.login(window, cx);
@@ -752,10 +824,10 @@ impl Ember {
                 "dependencies",
                 "settings",
                 lang.t("runtime.prepareDependencies"),
-                lang.t("settings.webview2Description"),
+                hint(&shared_prefix, "settings.webview2Description"),
                 false,
                 false,
-                free && !active && self.snap.runtime_prefix.is_some(),
+                shared_prefix.is_none() && self.snap.runtime_prefix.is_some(),
                 move |this, window, cx| {
                     this.overlay = None;
                     this.restore_focus(window, cx);
@@ -786,44 +858,34 @@ impl Ember {
                 false,
                 true,
                 move |this, _, cx| {
-                    let result = catalog::get(&game_id).map(shortcut::create);
                     this.overlay = None;
-                    match result {
-                        Some(Ok(())) => {
-                            let text = this.lang.t("options.shortcutDone");
-                            this.say(text, None, cx)
-                        }
-                        _ => {
-                            this.error = Some(crate::model::Msg::new("errors.shortcut.failed"));
-                            cx.notify();
-                        }
-                    }
+                    this.create_shortcut(&game_id, cx);
                 },
                 cx,
             ));
         }
-        rows.push(
-            self.action_row(
-                "relocate",
-                "download",
-                lang.t("install.installElsewhere"),
+        rows.push(self.action_row(
+            "relocate",
+            "download",
+            lang.t("install.installElsewhere"),
+            relocation.clone().unwrap_or_else(|| {
                 game.game_directory
                     .clone()
-                    .unwrap_or_else(|| lang.t("settings.gameNotInstalled")),
-                false,
-                true,
-                free && !active,
-                move |this, window, cx| {
-                    this.wizard.relocate = true;
-                    this.open(Overlay::Wizard(location.clone()), window, cx)
-                },
-                cx,
-            ),
-        );
+                    .unwrap_or_else(|| lang.t("settings.gameNotInstalled"))
+            }),
+            false,
+            true,
+            relocation.is_none(),
+            move |this, window, cx| {
+                this.wizard.relocate = true;
+                this.open(Overlay::Wizard(location.clone()), window, cx)
+            },
+            cx,
+        ));
         groups.push(group(lang.t("options.maintenance"), rows));
 
         if installed {
-            groups.push(self.uninstall_group(id, &game, free && !active, cx));
+            groups.push(self.uninstall_group(id, &game, free && !active, in_use, cx));
         }
 
         let body = div()
@@ -847,12 +909,34 @@ impl Ember {
         self.sheet(480., body, cx)
     }
 
+    /// Writes the shortcut off the UI thread: it may wait for another program.
+    fn create_shortcut(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(game) = catalog::get(id) else {
+            return;
+        };
+        let done = cx
+            .background_executor()
+            .spawn(async move { shortcut::create(game) });
+        cx.spawn(async move |this, cx| {
+            let result = done.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(()) => this.say(this.lang.t("options.shortcutDone"), None, cx),
+                Err(_) => {
+                    this.show_error(crate::model::Msg::new("errors.shortcut.failed"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Uninstalling needs no session, no pending update and the path confirmed.
     fn uninstall_group(
         &mut self,
         id: &str,
         game: &crate::model::GameState,
         free: bool,
+        in_use: Option<String>,
         cx: &mut Context<Self>,
     ) -> Div {
         let lang = self.lang;
@@ -863,7 +947,7 @@ impl Ember {
             "uninstall",
             "trash",
             lang.t("settings.uninstallGame"),
-            lang.t("uninstall.description"),
+            in_use.unwrap_or_else(|| lang.t("uninstall.description")),
             true,
             true,
             enabled,

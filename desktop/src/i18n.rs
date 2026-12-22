@@ -214,6 +214,19 @@ impl Lang {
         }
     }
 
+    /// A date inside a sentence: the words are lowercased, month names are not.
+    fn inline(self, date: String) -> String {
+        if date == self.t("date.today") || date == self.t("date.yesterday") {
+            date.to_lowercase()
+        } else {
+            date
+        }
+    }
+
+    pub fn date_inline(self, millis: i64) -> String {
+        self.inline(self.date(millis, false))
+    }
+
     pub fn date(self, millis: i64, clock: bool) -> String {
         match Local.timestamp_millis_opt(millis).single() {
             Some(at) if millis > 0 => self.date_at(at, Local::now(), clock),
@@ -267,6 +280,8 @@ mod tests {
         }
         let at = Local.with_ymd_and_hms(2026, 12, 3, 9, 0, 0).unwrap();
         assert_eq!(Lang::Es.date_at(at, now, true), "3 dic");
+        assert_eq!(Lang::En.inline(Lang::En.date_at(at, now, false)), "Dec 3");
+        assert_eq!(Lang::En.inline("Today".into()), "today");
         assert_eq!(Lang::En.date_at(now, now, true), "Today, 15:00");
         assert_eq!(Lang::Es.bytes(1.5 * 1024.0 * 1024.0), "1,5 MB");
     }

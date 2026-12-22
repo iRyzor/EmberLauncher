@@ -55,7 +55,10 @@ impl Ember {
         let mut card = self
             .now_card(&id, title, detail, actions, cx)
             .border_color(rgb(0x465131));
-        if let Some(p) = &job.progress {
+        if job.finishing() {
+            card = card.child(bar(1., 8.));
+        }
+        if let Some(p) = job.download_progress() {
             let amount = lang.tf(
                 "play.amount",
                 &[
@@ -135,12 +138,13 @@ impl Ember {
     fn pending_card(&mut self, id: &str, game: &GameState, cx: &mut Context<Self>) -> Option<Div> {
         let lang = self.lang;
         let info = catalog::get(id)?;
-        let free = !self.sync.busy() && self.snap.job_running().is_none();
+        let free = !self.sync.busy() && self.snap.user_job().is_none();
         let active = game.game_running || game.game_starting || game.stopping();
         let title = info.title.clone();
         let download = Call::game("update", id)
             .with("launch", false)
             .with("repair", false);
+        let resumed = download.clone().with("repair", game.resumable_repair);
         if game.recovery_needed {
             let button = self.call_button(
                 &format!("recover-{id}"),
@@ -236,7 +240,7 @@ impl Ember {
                 "download",
                 lang.t("updates.resumeDownload"),
                 Kind::Main,
-                download,
+                resumed,
                 free && !active,
                 cx,
             );
@@ -375,21 +379,27 @@ impl Ember {
             .snap
             .games
             .iter()
-            .filter(|(id, _)| job.as_ref().and_then(|j| j.game_id.as_ref()) != Some(id))
+            // An automatic job gives way, so its game keeps its actions.
+            .filter(|(id, _)| self.snap.user_job().and_then(|j| j.game_id.as_ref()) != Some(id))
             .map(|(id, g)| (id.clone(), g.clone()))
             .collect();
         for (id, game) in games {
             cards.extend(self.pending_card(&id, &game, cx));
         }
         if cards.is_empty() {
+            let (icon, color, key) = if self.check_incomplete {
+                ("circle-alert", AMBER, "activity.checkIncomplete")
+            } else {
+                ("circle-check", LIME, "activity.allUpToDate")
+            };
             cards.push(
                 panel()
                     .p(px(20.))
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(ic("circle-check", 20., LIME))
-                    .child(strong(lang.t("activity.allUpToDate"), 14., TXT)),
+                    .child(ic(icon, 20., color))
+                    .child(strong(lang.t(key), 14., TXT)),
             );
         }
         let events = &self.snap.activity;
@@ -408,7 +418,10 @@ impl Ember {
                     .map(|(i, e)| self.event(e, i + 1 == count)),
             )
         };
-        let free = self.loaded && !self.sync.busy() && self.snap.job_running().is_none();
+        let free = self.loaded
+            && !self.sync.busy()
+            && self.snap.user_job().is_none()
+            && self.check.is_none();
         let check = if free {
             button(
                 "check",

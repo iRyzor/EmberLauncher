@@ -104,10 +104,19 @@ struct Key {
     anchor: u8,
 }
 
+/// Article pictures are shrunk to this and only this many are decoded.
+const PICTURE: (u32, u32) = (1360, 2048);
+const PICTURES: usize = 32;
+
 /// Bitmaps decoded off the UI thread; `None` while pending or unreadable.
 #[derive(Default)]
 pub struct Bitmaps {
     ready: HashMap<Key, Option<Arc<RenderImage>>>,
+    /// The pictures of the article being read.
+    pictures: HashMap<PathBuf, Option<Arc<RenderImage>>>,
+    decoding: bool,
+    /// Dropped bitmaps whose textures are still to be freed.
+    stale: Vec<Arc<RenderImage>>,
 }
 
 fn art(name: &str) -> Option<&'static [u8]> {
@@ -120,19 +129,43 @@ fn read_file(path: &Path) -> Option<Vec<u8>> {
     (size <= 8 * 1024 * 1024).then(|| std::fs::read(path).ok())?
 }
 
-fn decode(key: &Key) -> Option<Arc<RenderImage>> {
-    let bytes: Cow<[u8]> = match &key.source {
-        Source::Art(name) => art(name)?.into(),
-        Source::Logo => LOGO.into(),
-        Source::File(path) => read_file(path)?.into(),
-    };
+fn open(bytes: Cow<[u8]>) -> Option<image::DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
-    let full = reader.decode().ok()?;
+    reader.decode().ok()
+}
+
+fn render(image: image::DynamicImage) -> Arc<RenderImage> {
+    let mut pixels = image.into_rgba8();
+    // The renderer expects BGRA.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+        pixels
+    )]))
+}
+
+/// The whole picture, no larger than the reader can show it.
+fn decode_picture(path: &Path) -> Option<Arc<RenderImage>> {
+    let mut full = open(read_file(path)?.into())?;
+    if full.width() > PICTURE.0 || full.height() > PICTURE.1 {
+        full = full.thumbnail(PICTURE.0, PICTURE.1);
+    }
+    Some(render(full))
+}
+
+fn decode(key: &Key) -> Option<Arc<RenderImage>> {
+    let bytes: Cow<[u8]> = match &key.source {
+        Source::Art(name) => art(name)?.into(),
+        Source::Logo => LOGO.into(),
+        Source::File(path) => read_file(path)?.into(),
+    };
+    let full = open(bytes)?;
     let (w, h) = (full.width(), full.height());
     if w == 0 || h == 0 {
         return None;
@@ -152,14 +185,7 @@ fn decode(key: &Key) -> Option<Arc<RenderImage>> {
             image::imageops::FilterType::CatmullRom,
         );
     }
-    let mut pixels = cropped.into_rgba8();
-    // The renderer expects BGRA.
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(smallvec::smallvec![
-        image::Frame::new(pixels)
-    ])))
+    Some(render(cropped))
 }
 
 impl Bitmaps {
@@ -184,9 +210,8 @@ impl Bitmaps {
             return found.clone();
         }
         if self.ready.len() >= 96 {
-            for image in std::mem::take(&mut self.ready).into_values().flatten() {
-                cx.drop_image(image, None);
-            }
+            let old = std::mem::take(&mut self.ready);
+            self.stale.extend(old.into_values().flatten());
         }
         self.ready.insert(key.clone(), None);
         cx.spawn(async move |this, cx| {
@@ -203,11 +228,69 @@ impl Bitmaps {
         .detach();
         None
     }
+
+    /// An article picture, decoding the wanted ones one at a time.
+    pub fn picture<V: 'static>(
+        &mut self,
+        path: &Path,
+        cx: &mut Context<V>,
+        access: fn(&mut V) -> &mut Bitmaps,
+    ) -> Option<Arc<RenderImage>> {
+        if let Some(found) = self.pictures.get(path) {
+            return found.clone();
+        }
+        if self.decoding || self.pictures.len() >= PICTURES {
+            return None;
+        }
+        self.decoding = true;
+        let path = path.to_path_buf();
+        self.pictures.insert(path.clone(), None);
+        cx.spawn(async move |this, cx| {
+            let job = path.clone();
+            let bitmap = cx
+                .background_executor()
+                .spawn(async move { decode_picture(&job) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let bitmaps = access(view);
+                bitmaps.decoding = false;
+                // Gone when the reader closed meanwhile.
+                if let Some(slot) = bitmaps.pictures.get_mut(&path) {
+                    *slot = bitmap;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        None
+    }
+
+    pub fn release_pictures(&mut self) {
+        let old = std::mem::take(&mut self.pictures);
+        self.stale.extend(old.into_values().flatten());
+    }
+
+    /// Frees dropped textures; the window being drawn has to be named.
+    pub fn sweep(&mut self, window: &mut Window, cx: &mut App) {
+        for image in self.stale.drain(..) {
+            cx.drop_image(image, Some(window));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Key, Source, decode};
+    use super::{Key, PICTURE, Source, decode, decode_picture};
+
+    #[test]
+    fn article_pictures_are_bounded() {
+        let path = std::env::temp_dir().join(format!("ember-picture-{}.png", std::process::id()));
+        image::RgbImage::new(4000, 1000).save(&path).unwrap();
+        let picture = decode_picture(&path).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(picture.size(0).width.0, PICTURE.0 as i32);
+        assert_eq!(picture.size(0).height.0, 340);
+    }
 
     #[test]
     fn catalog_art_is_embedded_and_crops_to_the_box() {

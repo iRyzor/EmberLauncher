@@ -4,7 +4,7 @@ use super::{on, widgets::*};
 use crate::app::Ember;
 use crate::model::catalog;
 use base64::Engine as _;
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::*;
 use std::sync::Arc;
 
@@ -31,7 +31,13 @@ impl Ember {
         let expired = self.snap.phase == "qr_expired";
         let image = self.qr_image().filter(|_| !expired);
         let failure = self.error.as_ref().map(|e| lang.msg(e));
-        let (status, color) = if expired {
+        // Signing in would end the session a running game is using.
+        let playing = self.snap.any_active();
+        let (status, color) = if playing {
+            (lang.t("errors.session.closeGameBeforeSwitch"), AMBER)
+        } else if self.login_queued {
+            (lang.t("errors.engine.waitForOperation"), SUB)
+        } else if expired {
             (lang.t("auth.qr.expiredTitle"), AMBER)
         } else if let Some(failure) = &failure {
             (failure.clone(), DANGER)
@@ -41,6 +47,7 @@ impl Ember {
             (lang.t("auth.qr.generating"), SUB)
         };
         let renew = expired || failure.is_some();
+        let image = image.filter(|_| !playing && !self.login_queued);
         let step = |n: &'static str, text: String| {
             div()
                 .flex()
@@ -74,7 +81,8 @@ impl Ember {
                 SUB,
             )),
         };
-        let remember = self.remember_switch(cx);
+        let refusal = self.refusal(playing, "errors.session.closeGameBeforeSwitch");
+        let remember = self.remember_switch(cx).disabled(refusal.is_some());
         let content = div()
             .flex()
             .gap(px(34.))
@@ -89,17 +97,16 @@ impl Ember {
                     .flex_none()
                     .child(code)
                     .child(txt(status, 12., color).text_center())
-                    .when(renew, |s| {
-                        s.child(
-                            button(
-                                "new-code",
-                                "refresh-cw",
-                                lang.t("auth.qr.generateAnother"),
-                                Kind::Main,
-                                36.,
-                            )
-                            .on_click(on(cx, |this, window, cx| this.login(window, cx))),
-                        )
+                    .child({
+                        let label = lang.t("auth.qr.generateAnother");
+                        let kind = if renew { Kind::Main } else { Kind::Plain };
+                        if playing {
+                            disabled("refresh-cw", label, kind, 36.).into_any_element()
+                        } else {
+                            button("new-code", "refresh-cw", label, kind, 36.)
+                                .on_click(on(cx, |this, window, cx| this.login(window, cx)))
+                                .into_any_element()
+                        }
                     }),
             )
             .child(

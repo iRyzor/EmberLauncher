@@ -8,6 +8,7 @@ pub fn supported() -> bool {
     !cfg!(target_os = "macos")
 }
 
+#[cfg(any(not(windows), test))]
 /// An `Exec` argument quoted as the Desktop Entry specification requires: the
 /// quoting rule escapes first, then the string-value rule doubles backslashes.
 pub fn exec_argument(value: &str) -> String {
@@ -26,6 +27,7 @@ pub fn exec_argument(value: &str) -> String {
     value_escape(&quoted)
 }
 
+#[cfg(any(not(windows), test))]
 fn value_escape(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -34,6 +36,7 @@ fn value_escape(value: &str) -> String {
         .replace('\r', "\\r")
 }
 
+#[cfg(any(not(windows), test))]
 pub fn desktop_entry(executable: &str, game: &Game) -> String {
     format!(
         "[Desktop Entry]\nType=Application\nVersion=1.0\nName={}\nExec={} --play {}\nIcon=ember-launcher\nTerminal=false\nCategories=Game;\n",

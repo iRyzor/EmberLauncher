@@ -59,7 +59,7 @@ fn primary_button_state_table() {
             json!({"game_installed": true, "game_starting": true}),
             json!({}),
             Primary::Starting,
-            false,
+            true,
         ),
         (
             json!({"game_installed": true, "game_running": true}),
@@ -159,18 +159,147 @@ fn a_stale_snapshot_never_overwrites_a_newer_one() {
 }
 
 #[test]
-fn queued_play_waits_for_login_and_automatic_check() {
+fn queued_play_waits_for_the_session_and_never_fires_under_an_overlay() {
     let mut s = with_game(json!({"game_installed": true}), json!({"connected": false}));
-    assert!(!pending_ready(&s));
+    let at = |s: &Snapshot, covered, login| queued(s, "a", false, covered, login);
+    assert_eq!(queued(&s, "a", true, false, false), Queued::Wait);
+    assert_eq!(at(&s, false, true), Queued::Wait);
+    // Nothing is going to connect it: ask.
+    assert_eq!(at(&s, false, false), Queued::NeedLogin);
+    s.job = serde_json::from_value(json!({"kind": "restore_account", "running": true})).unwrap();
+    assert_eq!(at(&s, false, false), Queued::Wait);
+    // A failed restore needs the user.
+    s.job = serde_json::from_value(json!({"kind": "restore_account", "running": false,
+        "error": {"key": "errors.session.savedInvalid"}}))
+    .unwrap();
+    assert_eq!(at(&s, false, false), Queued::NeedLogin);
     s.connected = true;
-    assert!(pending_ready(&s));
-    s.job = Some(
-        serde_json::from_value(
-            json!({"kind": "check_updates", "running": true, "automatic": true}),
-        )
-        .unwrap(),
+    assert_eq!(at(&s, true, false), Queued::Wait);
+    assert_eq!(at(&s, false, false), Queued::Fire);
+    s.job = serde_json::from_value(json!({"kind": "prepare", "game_id": "b", "running": true}))
+        .unwrap();
+    assert_eq!(at(&s, false, false), Queued::Wait);
+    // The engine gives way for an automatic job.
+    s.job = serde_json::from_value(
+        json!({"kind": "check_updates", "game_id": "a", "running": true, "automatic": true}),
+    )
+    .unwrap();
+    assert_eq!(at(&s, false, false), Queued::Fire);
+}
+
+#[test]
+fn a_missing_executable_offers_repair() {
+    let button = |game: Value| primary(&with_game(game, json!({})), "a", true, false).0;
+    let broken = json!({"version": 3, "game_directory": "/g"});
+    assert_eq!(button(broken), Primary::Repair);
+    assert_eq!(button(json!({"repairable": true})), Primary::Repair);
+    assert_eq!(
+        button(json!({"version": 3, "game_directory": "/g", "repairable": false})),
+        Primary::Install
     );
-    assert!(!pending_ready(&s));
+    assert_eq!(
+        button(json!({"version": 3, "game_directory": "/g", "fresh_destination": true})),
+        Primary::ContinueInstall
+    );
+}
+
+#[test]
+fn playing_without_updating_is_offered_only_when_play_would_update() {
+    let update = json!({"game_installed": true, "updates": {"update_available": true}});
+    let offers =
+        |game: &Value, extra: Value| offers_plain(&with_game(game.clone(), extra), "a", true);
+    assert!(offers(&update, json!({})));
+    assert!(offers(&update, json!({"connected": false})));
+    assert!(offers(
+        &json!({"game_installed": true, "prepared": true}),
+        json!({})
+    ));
+    assert!(!offers(&json!({"game_installed": true}), json!({})));
+    assert!(!offers(
+        &update,
+        json!({"job": {"kind": "update", "game_id": "a", "running": true}})
+    ));
+    assert!(offers(
+        &update,
+        json!({"job": {"kind": "prepare", "game_id": "a", "running": true,
+        "automatic": true}})
+    ));
+}
+
+#[test]
+fn a_dismissed_failure_is_forgotten_once_it_is_gone() {
+    let failed = with_game(
+        json!({"stop": {"kind": "stop_game", "running": false, "error": "errors.x"}}),
+        json!({"job": {"kind": "verify", "game_id": "a", "error": "errors.y"}}),
+    );
+    let mut dismissed = failures(&failed);
+    assert_eq!(dismissed.len(), 2);
+    let retrying = with_game(
+        json!({"stop": {"kind": "stop_game", "running": true}}),
+        json!({"job": {"kind": "verify", "game_id": "a", "running": true}}),
+    );
+    let present = failures(&retrying);
+    dismissed.retain(|s| present.contains(s));
+    assert!(dismissed.is_empty());
+}
+
+#[test]
+fn a_retry_repeats_the_original_payload() {
+    let mut calls = Calls::default();
+    let bootstrap = Call::game("bootstrap", "a")
+        .with("prefix", "/p")
+        .with("runner", "/w");
+    calls.record(&bootstrap);
+    assert_eq!(calls.get("bootstrap", None), Some(&bootstrap));
+    let repair = Call::game("update", "a").with("repair", true);
+    calls.record(&repair);
+    assert_eq!(calls.get("update", Some("a")), Some(&repair));
+    assert_eq!(calls.get("update", Some("b")), None);
+    assert_eq!(calls.get("verify", Some("a")), None);
+}
+
+#[test]
+fn a_check_run_keeps_every_failure() {
+    let done = |id: &str, error: Value| {
+        snap(json!({"job": {"kind": "check_updates", "game_id": id, "error": error}}))
+    };
+    let mut run = CheckRun::new(["a".to_string(), "b".into(), "c".into()]);
+    assert_eq!(run.next_game().as_deref(), Some("a"));
+    run.observe(&done("a", json!("errors.stove.network")));
+    assert_eq!(run.next_game().as_deref(), Some("b"));
+    run.rejected(Msg::new("errors.engine.waitForOperation"));
+    assert_eq!(run.next_game().as_deref(), Some("c"));
+    run.observe(&done("c", Value::Null));
+    assert_eq!(run.next_game(), None);
+    assert!(!run.unconfirmed);
+    assert_eq!(run.failures.len(), 2);
+    assert_eq!(run.failures[0].0, "a");
+    // A result never seen is not a success.
+    let mut run = CheckRun::new(["a".to_string()]);
+    run.next_game();
+    assert_eq!(run.next_game(), None);
+    assert!(run.unconfirmed);
+}
+
+#[test]
+fn the_wizard_advances_after_preparing_the_location() {
+    let running = snap(json!({"job": {"kind": "bootstrap", "running": true}}));
+    let finished = snap(json!({"job": {"kind": "bootstrap", "running": false,
+        "result": {"prefix_created": true}}}));
+    assert!(bootstrap_succeeded(&running, &finished));
+    let failed = snap(json!({"job": {"kind": "bootstrap", "error": "errors.x"}}));
+    assert!(!bootstrap_succeeded(&running, &failed));
+    assert!(!bootstrap_succeeded(&finished, &finished));
+    assert!(changes(&running, &finished).contains(&Transition::JobDone("bootstrap".into())));
+    let game = GameState::default();
+    assert_eq!(wizard_step(&game, true, true, true, false), Step::Location);
+    assert_eq!(
+        wizard_step(&game, true, false, false, false),
+        Step::Location
+    );
+    // Never the location again, even before the engine reports the destination.
+    assert_eq!(wizard_step(&game, true, false, false, true), Step::Install);
+    assert_eq!(wizard_step(&game, false, false, false, true), Step::Connect);
 }
 
 #[test]
@@ -213,18 +342,24 @@ fn changes_report_transitions_only() {
 }
 
 #[test]
-fn job_errors_have_a_stable_identity_and_a_retry() {
-    let job: Job = serde_json::from_value(json!({"kind": "update", "game_id": "a", "launch": true,
+fn job_errors_have_a_stable_identity() {
+    let job: Job = serde_json::from_value(json!({"kind": "update", "game_id": "a",
         "error": {"key": "errors.stove.termsRequired", "params": {"game_id": "a"}}}))
     .unwrap();
     assert_eq!(
         error_signature(&job).unwrap(),
         "update:a:errors.stove.termsRequired"
     );
-    assert_eq!(
-        retry_call(&job).payload,
-        json!({"game_id": "a", "launch": true, "repair": false})
-    );
+}
+
+#[test]
+fn transfer_figures_end_with_the_download() {
+    let job = |step: &str| -> Job {
+        serde_json::from_value(json!({"kind": "update", "step": step, "progress": {}})).unwrap()
+    };
+    assert!(job("download").download_progress().is_some());
+    assert!(job("apply").download_progress().is_none());
+    assert!(job("apply").finishing());
 }
 
 #[test]

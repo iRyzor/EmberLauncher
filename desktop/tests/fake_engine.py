@@ -242,6 +242,36 @@ elif SCENARIO == "reauth":
     state.update(reauth_required=True, phase="session_expired")
 elif SCENARIO == "restoring":
     state.update(connected=False, remember_session=True, job=job("restore_account", None))
+elif SCENARIO == "failed_update":
+    set_update(CZN)
+elif SCENARIO == "queued":
+    # Another game's download holds the session for a while.
+    set_update(E7)
+    state["job"] = job("prepare", E7, progress=progress(0.2), _rate=0.05)
+elif SCENARIO == "restore_fails":
+    signed_out()
+    state["remember_session"] = True
+elif SCENARIO == "broken":
+    # The executable is gone; the installation is still known.
+    games[CZN].update(game_installed=False, repairable=True)
+elif SCENARIO == "automatic":
+    set_update(CZN)
+    state["job"] = job("prepare", CZN, automatic=True, progress=progress(0.37))
+elif SCENARIO == "bootstrap":
+    games[CZN] = missing()
+    state.update(runtime_prefix=None, activity=[])
+elif SCENARIO == "applying":
+    set_update(CZN)
+    full = progress(1)
+    full.update(bytes_per_second=0, eta_seconds=None)
+    state["job"] = job("update", CZN, step="apply", launch=True, repair=False, progress=full)
+elif SCENARIO == "starting":
+    games[CZN].update(game_starting=True, launch_phase="launch_waiting_sdk")
+elif SCENARIO == "running_signed_out":
+    signed_out()
+    games[CZN].update(game_running=True)
+elif SCENARIO == "uninstall_error":
+    signed_out()
 elif SCENARIO == "pending":
     set_update(E7)
     games[E7].update(
@@ -333,14 +363,23 @@ def advance():
         if SCENARIO in ("qr_connect", "setup") and login_polls >= 3:
             state.update(image=None, connected=True, phase="ready")
     current = state["job"]
-    if not current or not current["running"] or SCENARIO in ("installing", "downloading", "restoring"):
+    static = ("installing", "downloading", "restoring", "automatic", "applying")
+    if not current or not current["running"] or SCENARIO in static:
         return
     game_id = current["game_id"]
+    if current["kind"] == "restore_account":
+        current["_done"] = current.get("_done", 0) + 1
+        if current["_done"] >= 2:
+            current.update(running=False, error={"key": "errors.session.savedInvalid", "params": {}})
+        return
     if current["kind"] in ("update", "prepare"):
-        done = current.get("_done", 0) + 0.25
+        done = current.get("_done", 0) + current.get("_rate", 0.25)
         current["_done"] = done
         current["progress"] = progress(min(done, 1))
         if done < 1:
+            return
+        if SCENARIO == "failed_update":
+            current.update(running=False, error={"key": "errors.download.interrupted", "params": {}})
             return
         current.update(running=False, result={"updated": True, "repaired_files": 0, "launched": current.get("launch", False)})
         target = games[game_id]
@@ -353,6 +392,12 @@ def advance():
             target["game_running"] = True
         return
     current.update(running=False)
+    if current["kind"] == "uninstall" and SCENARIO == "uninstall_error":
+        current["error"] = {"key": "errors.uninstall.trashFailedReview", "params": {}}
+        return
+    if current["kind"] == "check_updates" and SCENARIO == "check_fails" and game_id == E7:
+        current["error"] = {"key": "errors.stove.network", "params": {}}
+        return
     if current["kind"] == "check_updates":
         current["result"] = games[game_id]["updates"] or {}
     elif current["kind"] == "bootstrap":
@@ -368,7 +413,7 @@ def advance():
     elif current["kind"] == "verify":
         current["result"] = {"matching": 812, "files": 812}
     else:
-        current["result"] = {"runtime_ready": True, "uninstalled": True}
+        current["result"] = {"runtime_ready": True, "runtime_version": "126.0.2592.87", "uninstalled": True}
 
 
 def act(action, payload):
@@ -391,6 +436,12 @@ def act(action, payload):
         login_polls = 0
         if SCENARIO == "qr_expired":
             state.update(image=None, phase="qr_expired")
+    elif action == "open_folder" and SCENARIO == "sheet_error":
+        error = {"key": "errors.install.openFolderFailed", "params": {}}
+    elif action == "restore_session" and SCENARIO == "restore_fails":
+        state["job"] = job("restore_account", None)
+    elif action == "renew_session":
+        state["job"] = job(action, None)
     elif action == "logout":
         signed_out()
     elif action == "account_settings":
@@ -412,8 +463,8 @@ def act(action, payload):
     elif action == "bootstrap":
         state["_prefix"] = payload["prefix"]
         state["job"] = job("bootstrap", None, detail="runtime.installingWebview2")
-    elif action in ("check_updates", "verify", "prepare_dependencies", "uninstall", "apply_update", "recover_update", "renew_session"):
-        state["job"] = job(action, None if action == "renew_session" else game_id)
+    elif action in ("check_updates", "verify", "prepare_dependencies", "uninstall", "apply_update", "recover_update"):
+        state["job"] = job(action, game_id)
     elif action == "settings":
         overrides = payload.get("overrides")
         if overrides is None:

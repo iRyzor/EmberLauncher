@@ -3,7 +3,7 @@
 use super::{on, widgets::*};
 use crate::{
     app::{Ember, Overlay, Page},
-    model::{Primary, catalog, primary},
+    model::{Primary, catalog, offers_plain, primary},
 };
 use gpui_kit::component::input::{Input, MoveDown, MoveUp};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -13,6 +13,7 @@ use std::time::Duration;
 #[derive(Clone)]
 enum Command {
     Play(String),
+    PlayPlain(String),
     Options(String),
     Read(String, u64),
     Check,
@@ -32,6 +33,7 @@ impl Ember {
             let (icon, key) = match primary(&self.snap, &game.id, true, false).0 {
                 Primary::Install | Primary::ContinueInstall => ("download", "palette.install"),
                 Primary::UpdateAndPlay => ("download", "palette.update"),
+                Primary::Repair => ("wrench", "palette.repair"),
                 _ => ("play", "palette.play"),
             };
             list.push((
@@ -40,6 +42,14 @@ impl Ember {
                 action.clone(),
                 Command::Play(game.id.clone()),
             ));
+            if offers_plain(&self.snap, &game.id, true) {
+                list.push((
+                    "play",
+                    lang.tf("palette.playWithoutUpdating", &[("game", &game.title)]),
+                    action.clone(),
+                    Command::PlayPlain(game.id.clone()),
+                ));
+            }
         }
         for game in catalog::games() {
             if self.snap.games.contains_key(&game.id) {
@@ -100,6 +110,7 @@ impl Ember {
         self.overlay = None;
         match command {
             Command::Play(id) => self.play(&id, window, cx),
+            Command::PlayPlain(id) => self.play_plain(&id, window, cx),
             Command::Options(id) => {
                 self.go(Page::Game(id.clone()), window, cx);
                 self.open(Overlay::Options(id), window, cx);

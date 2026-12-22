@@ -1,9 +1,9 @@
 //! Rules the views follow: the primary button, snapshot ordering, the
 //! experimental gate, queued play and what changed between two snapshots.
 
-use super::{GameState, Job, Snapshot};
+use super::{GameState, Job, Msg, Snapshot};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Keeps a late poll from overwriting the result of a newer action.
 #[derive(Default)]
@@ -53,6 +53,8 @@ pub enum Primary {
     NewsOnly,
     Install,
     ContinueInstall,
+    /// Files are missing: download them again.
+    Repair,
     ConnectAndPlay,
     UpdateAndPlay,
     Play,
@@ -85,7 +87,7 @@ pub fn primary(snap: &Snapshot, id: &str, loaded: bool, busy: bool) -> (Primary,
         return (Primary::Closing, false);
     }
     if g.game_starting {
-        return (Primary::Starting, false);
+        return (Primary::Starting, !busy);
     }
     if g.game_running {
         return (Primary::CloseGame, !busy);
@@ -97,14 +99,15 @@ pub fn primary(snap: &Snapshot, id: &str, loaded: bool, busy: bool) -> (Primary,
     {
         return (Primary::Progress, false);
     }
-    // Unattended jobs never block: the engine cancels a download for the user,
-    // and a press during a check is queued until it ends.
+    // Unattended jobs never block: the engine gives way to the user.
     let blocking = job.is_some_and(|j| !j.automatic && (session_job(j) || j.game_id.is_none()));
     if blocking {
         return (Primary::Preparing, false);
     }
     let button = if g.recovery_needed {
         Primary::Recover
+    } else if !g.game_installed && g.repairable() {
+        Primary::Repair
     } else if !g.game_installed {
         if g.prepared || g.resumable_download.is_some() || g.fresh_destination {
             Primary::ContinueInstall
@@ -158,6 +161,18 @@ impl Call {
     }
 }
 
+/// Whether the game can also be started as installed, skipping the update the
+/// primary action would do first.
+pub fn offers_plain(snap: &Snapshot, id: &str, loaded: bool) -> bool {
+    snap.games
+        .get(id)
+        .is_some_and(|g| g.game_installed && (g.update_available() || g.prepared))
+        && matches!(
+            primary(snap, id, loaded, false).0,
+            Primary::UpdateAndPlay | Primary::ConnectAndPlay
+        )
+}
+
 /// Play request for a game, with the update chosen from the latest state.
 pub fn play_call(game: &GameState, id: &str) -> Call {
     match play_action(game) {
@@ -202,12 +217,42 @@ impl Gate {
     }
 }
 
-/// Whether a queued play can run: connected and no automatic check in the way.
-pub fn pending_ready(snap: &Snapshot) -> bool {
-    snap.connected
-        && !snap
-            .job_running()
-            .is_some_and(|j| j.automatic && j.kind == "check_updates")
+/// A play the user asked for that cannot be sent yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pending {
+    pub id: String,
+    /// Start as installed, without updating.
+    pub plain: bool,
+    /// The sign-in dialog was opened for it: it lives only while that is open.
+    pub dialog: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queued {
+    Wait,
+    Fire,
+    /// Nothing will connect by itself: ask the user to sign in.
+    NeedLogin,
+}
+
+/// What a queued play can do now. `covered` is any overlay other than sign-in.
+pub fn queued(snap: &Snapshot, id: &str, busy: bool, covered: bool, login_open: bool) -> Queued {
+    let job = snap.user_job();
+    if busy || job.is_some_and(|j| matches!(j.kind.as_str(), "restore_account" | "renew_session")) {
+        return Queued::Wait;
+    }
+    if !snap.connected {
+        return if job.is_some() || login_open {
+            Queued::Wait
+        } else {
+            Queued::NeedLogin
+        };
+    }
+    if covered || primary(snap, id, true, false).0 == Primary::Preparing {
+        Queued::Wait
+    } else {
+        Queued::Fire
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,14 +312,133 @@ pub fn error_signature(job: &Job) -> Option<String> {
     ))
 }
 
-/// The request that repeats a finished job.
-pub fn retry_call(job: &Job) -> Call {
-    let mut call = Call::new(&job.kind, json!({}));
-    if let Some(id) = &job.game_id {
-        call = call.with("game_id", id.clone());
+pub fn stop_signature(id: &str, game: &GameState) -> Option<String> {
+    let stop = game.stop.as_ref().filter(|s| !s.running)?;
+    Some(format!("stop:{id}:{}", stop.error.as_ref()?.key))
+}
+
+/// The failures the snapshot still carries. A dismissal is forgotten once its
+/// failure is gone, so the next one of the same kind shows again.
+pub fn failures(snap: &Snapshot) -> HashSet<String> {
+    snap.job
+        .as_ref()
+        .and_then(error_signature)
+        .into_iter()
+        .chain(
+            snap.games
+                .iter()
+                .filter_map(|(id, g)| stop_signature(id, g)),
+        )
+        .collect()
+}
+
+/// The requests sent, so a retry repeats one with its whole payload.
+#[derive(Default)]
+pub struct Calls(HashMap<(String, String), Call>);
+
+impl Calls {
+    fn key(kind: &str, game: Option<&str>) -> (String, String) {
+        // Account and prefix jobs never carry a game.
+        let game = game.filter(|_| !matches!(kind, "bootstrap" | "renew_session"));
+        (kind.into(), game.unwrap_or_default().into())
     }
-    if job.kind == "update" {
-        call = call.with("launch", job.launch).with("repair", job.repair);
+
+    pub fn record(&mut self, call: &Call) {
+        self.0
+            .insert(Self::key(&call.action, call.game_id()), call.clone());
     }
-    call
+
+    pub fn get(&self, kind: &str, game: Option<&str>) -> Option<&Call> {
+        self.0.get(&Self::key(kind, game))
+    }
+}
+
+/// "Check for updates" over every installed game, one job after another.
+#[derive(Default)]
+pub struct CheckRun {
+    queue: VecDeque<String>,
+    pub current: Option<String>,
+    pub failures: Vec<(String, Msg)>,
+    /// A check ended without its result being seen.
+    pub unconfirmed: bool,
+}
+
+impl CheckRun {
+    pub fn new(games: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            queue: games.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// The next game to check.
+    pub fn next_game(&mut self) -> Option<String> {
+        self.unconfirmed |= self.current.is_some();
+        self.current = self.queue.pop_front();
+        self.current.clone()
+    }
+
+    /// Takes the result of the current check from a finished job.
+    pub fn observe(&mut self, snap: &Snapshot) {
+        let Some(job) = snap
+            .job
+            .as_ref()
+            .filter(|j| !j.running && j.kind == "check_updates" && j.game_id == self.current)
+        else {
+            return;
+        };
+        if let Some(id) = self.current.take() {
+            match &job.error {
+                Some(error) => self.failures.push((id, error.clone())),
+                None => self.unconfirmed |= job.result_flag("cancelled"),
+            }
+        }
+    }
+
+    /// The engine refused to start the current check.
+    pub fn rejected(&mut self, error: Msg) {
+        if let Some(id) = self.current.take() {
+            self.failures.push((id, error));
+        }
+    }
+}
+
+/// Whether the location was just prepared, which the wizard never asks again.
+pub fn bootstrap_succeeded(prev: &Snapshot, next: &Snapshot) -> bool {
+    prev.job_running().is_some_and(|j| j.kind == "bootstrap")
+        && next.job.as_ref().is_some_and(|j| {
+            j.kind == "bootstrap" && !j.running && j.error.is_none() && !j.result_flag("cancelled")
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Location,
+    Connect,
+    Install,
+    Done,
+}
+
+/// The wizard step. `relocate` is an explicit wish to choose a location again,
+/// `prepared` that this wizard already prepared one.
+pub fn wizard_step(
+    game: &GameState,
+    connected: bool,
+    preparing: bool,
+    relocate: bool,
+    prepared: bool,
+) -> Step {
+    let destination =
+        prepared || game.fresh_destination || game.prepared || game.resumable_download.is_some();
+    if preparing || relocate {
+        Step::Location
+    } else if game.game_installed {
+        Step::Done
+    } else if !destination {
+        Step::Location
+    } else if !connected {
+        Step::Connect
+    } else {
+        Step::Install
+    }
 }

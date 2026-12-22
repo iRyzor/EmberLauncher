@@ -13,10 +13,10 @@ pub use install::Wizard;
 pub use news::NewsStore;
 
 use crate::{
-    app::{Dismiss, Ember, OpenPalette, Overlay, Page},
+    app::{Dismiss, Ember, Failure, OpenPalette, Overlay, Page},
     assets::Source,
     i18n::Lang,
-    model::{Msg, catalog},
+    model::{catalog, offers_plain},
 };
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::switch::Switch;
@@ -218,6 +218,16 @@ impl Ember {
             )
     }
 
+    /// Why the engine would refuse a change now: it is busy, or `running` games
+    /// are in the way, which `key` explains.
+    pub fn refusal(&self, running: bool, key: &str) -> Option<String> {
+        if self.sync.busy() || self.snap.user_job().is_some() {
+            Some(self.lang.t("errors.engine.waitForOperation"))
+        } else {
+            running.then(|| self.lang.t(key))
+        }
+    }
+
     /// The game's art filling a box of the given size.
     pub fn art(
         &mut self,
@@ -308,6 +318,10 @@ impl Ember {
     /// The short state line of a game in the sidebar and library.
     pub fn note(&self, id: &str) -> (String, u32) {
         let lang = self.lang;
+        // Without an engine the last known state is not worth repeating.
+        if self.engine_failure.is_some() {
+            return (String::new(), DIM);
+        }
         let Some(game) = self.snap.games.get(id) else {
             let key = if catalog::get(id).is_some_and(|g| g.installable) && !self.loaded {
                 "common.loading"
@@ -327,7 +341,7 @@ impl Ember {
             .job_running()
             .filter(|j| j.game_id.as_deref() == Some(id) && j.kind != "check_updates")
         {
-            let text = match &job.progress {
+            let text = match job.download_progress() {
                 Some(p) if p.phase == "download" => lang.tf(
                     "play.downloading",
                     &[("percent", &format!("{:.0}", p.fraction() * 100.))],
@@ -337,7 +351,10 @@ impl Ember {
             return (text, LEAF);
         }
         if game.recovery_needed {
-            return (lang.t("updates.operationNeedsRecovery"), AMBER);
+            return (lang.t("play.needsRecoveryShort"), AMBER);
+        }
+        if !game.game_installed && game.repairable() {
+            return (lang.t("play.filesMissing"), AMBER);
         }
         if !game.game_installed {
             return (lang.t("library.availableToInstall"), DIM);
@@ -356,8 +373,8 @@ impl Ember {
         let progress = self
             .snap
             .job_running()
-            .filter(|j| j.game_id.as_deref() == Some(game.id.as_str()))
-            .and_then(|j| j.progress.as_ref())
+            .filter(|j| self.engine_failure.is_none() && j.game_id.as_deref() == Some(&game.id))
+            .and_then(|j| j.download_progress())
             .map(|p| p.fraction());
         let art = self.art(&game.id, (42., 42.), 0, 8., cx);
         let id = game.id.clone();
@@ -385,7 +402,9 @@ impl Ember {
                             .text_color(rgb(if active { LIME } else { TXT }))
                             .child(game.title.clone()),
                     )
-                    .child(txt(note, 12., color))
+                    .when(!note.is_empty(), |s| {
+                        s.child(txt(note, 12., color).line_clamp(2))
+                    })
                     .children(progress.map(|p| bar(p, 4.).mt(px(5.)))),
             )
             .when(unread > 0, |s| {
@@ -410,11 +429,14 @@ impl Ember {
     fn sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let lang = self.lang;
         let logo = self.bitmap(Source::Logo, (40., 40.), 50, 9., cx);
-        let pending = self.snap.games.values().any(|g| g.update_available())
-            || self
-                .snap
-                .job_running()
-                .is_some_and(|j| j.progress.is_some());
+        let down = self.engine_failure.is_some();
+        let pending = !down
+            && (self.snap.games.values().any(|g| g.update_available())
+                || self
+                    .snap
+                    .job_running()
+                    .is_some_and(|j| j.download_progress().is_some()));
+        let connected = self.snap.connected && !down;
         let games: Vec<_> = (0..catalog::games().len())
             .map(|i| self.game_nav(i, cx).into_any_element())
             .collect();
@@ -422,9 +444,11 @@ impl Ember {
             .snap
             .job_running()
             .is_some_and(|j| j.kind == "restore_account");
-        let account = if restoring {
+        let account = if down {
+            "—".into()
+        } else if restoring {
             lang.t("auth.restoringSession")
-        } else if self.snap.connected {
+        } else if connected {
             lang.t("account.sessionConnected")
         } else {
             lang.t("auth.signIn")
@@ -558,7 +582,7 @@ impl Ember {
                                     .right_0()
                                     .size(px(10.))
                                     .rounded_full()
-                                    .bg(rgb(if self.snap.connected { LIME } else { AMBER }))
+                                    .bg(rgb(if connected { LIME } else { AMBER }))
                                     .border_2()
                                     .border_color(rgb(SIDE)),
                             ),
@@ -583,32 +607,11 @@ impl Ember {
 
     // ---- banners and toast ----
 
-    /// The error to show and whether repeating the last request makes sense.
-    fn current_error(&self) -> Option<(Msg, Option<String>)> {
-        if let Some(error) = &self.error {
-            return Some((error.clone(), None));
-        }
-        // A failed session restore is a notice, not an error.
-        if let Some(job) = self
-            .snap
-            .job
-            .as_ref()
-            .filter(|j| !j.automatic && j.kind != "restore_account")
-            && let Some(signature) = crate::model::error_signature(job)
-            && !self.dismissed.contains(&signature)
-        {
-            return job.error.clone().map(|e| (e, job.game_id.clone()));
-        }
-        self.snap.games.iter().find_map(|(id, game)| {
-            let error = game.stop.as_ref()?.error.as_ref()?;
-            (!self.dismissed.contains(&format!("stop:{id}:{}", error.key)))
-                .then(|| (error.clone(), Some(id.clone())))
-        })
-    }
-
-    fn error_banner(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        let (error, game) = self.current_error()?;
+    fn error_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (error, game, source) = self.current_error()?;
         let lang = self.lang;
+        let retry = self.retry_target();
+        let plain = self.failed_update(&source);
         let id = error
             .param("game_id")
             .map(String::from)
@@ -636,7 +639,9 @@ impl Ember {
                     .on_click(on(cx, move |this, _, cx| this.open_terms(&id, cx))),
                 );
             }
-            actions = actions.child(self.retry_button(lang.t("terms.retry"), cx));
+            if retry.is_some() {
+                actions = actions.child(self.retry_button(lang.t("terms.retry"), cx));
+            }
         } else if key.starts_with("errors.session.") || key.starts_with("auth.") {
             if !self.snap.connected {
                 actions = actions.child(
@@ -647,10 +652,7 @@ impl Ember {
                         Kind::Plain,
                         34.,
                     )
-                    .on_click(on(cx, |this, window, cx| {
-                        this.error = None;
-                        this.login(window, cx)
-                    })),
+                    .on_click(on(cx, |this, window, cx| this.login(window, cx))),
                 );
             }
         } else if key.starts_with("errors.install.select") && id.is_some() {
@@ -664,7 +666,7 @@ impl Ember {
                     34.,
                 )
                 .on_click(on(cx, move |this, window, cx| {
-                    this.error = None;
+                    this.dismiss_error(cx);
                     this.open(Overlay::Wizard(id.clone()), window, cx)
                 })),
             );
@@ -682,9 +684,31 @@ impl Ember {
                     this.game_call("prepare_dependencies", &id, window, cx)
                 })),
             );
-        } else {
+        } else if retry.is_some() {
             actions = actions.child(self.retry_button(lang.t("common.retry"), cx));
         }
+        if let Some(id) = plain {
+            actions = actions.child(
+                button(
+                    "err-plain",
+                    "play",
+                    lang.t("play.withoutUpdating"),
+                    Kind::Plain,
+                    34.,
+                )
+                .on_click(on(cx, move |this, window, cx| {
+                    this.dismiss_error(cx);
+                    this.play_plain(&id, window, cx)
+                })),
+            );
+        }
+        let text = match &self.error_game {
+            Some(game) if source == Failure::Action => lang.tf(
+                "updates.checkFailedFor",
+                &[("game", game), ("error", &lang.msg(&error))],
+            ),
+            _ => lang.msg(&error),
+        };
         Some(
             div()
                 .mx(px(24.))
@@ -706,7 +730,7 @@ impl Ember {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(txt(lang.msg(&error), 14., TXT))
+                        .child(txt(text, 14., TXT))
                         .child(actions),
                 )
                 .child(
@@ -714,6 +738,27 @@ impl Ember {
                         .on_click(on(cx, |this, _, cx| this.dismiss_error(cx))),
                 ),
         )
+    }
+
+    /// The game whose update just failed and can still be played as installed.
+    fn failed_update(&self, source: &Failure) -> Option<String> {
+        let updating = |kind: &str| matches!(kind, "update" | "prepare" | "apply_update");
+        let id = match source {
+            Failure::Action => self
+                .error_call
+                .as_ref()
+                .filter(|c| updating(&c.action))?
+                .game_id()?,
+            Failure::Job(_) => self
+                .snap
+                .job
+                .as_ref()
+                .filter(|j| updating(&j.kind))?
+                .game_id
+                .as_deref()?,
+            Failure::Stop { .. } => return None,
+        };
+        offers_plain(&self.snap, id, self.loaded).then(|| id.to_string())
     }
 
     fn retry_button(&self, label: String, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -849,6 +894,10 @@ impl Ember {
 
     /// A panel sliding in from the right.
     pub fn sheet(&self, width: f32, body: impl IntoElement, cx: &mut Context<Self>) -> AnyElement {
+        // What fails while the sheet is up is explained inside it.
+        let error = self
+            .error_banner(cx)
+            .map(|banner| banner.mt_0().mb(px(16.)));
         self.shade(cx)
             .child(
                 div()
@@ -872,7 +921,8 @@ impl Ember {
                             .flex()
                             .flex_col()
                             .track_focus(&self.overlay_focus)
-                            .child(body)
+                            .child(div().flex_1().min_h_0().child(body))
+                            .children(error)
                             .focus_trap(ElementId::Name("sheet".into()), &self.overlay_focus)
                     })
                     .with_animation(
@@ -986,6 +1036,10 @@ impl Render for Ember {
             self.inputs.sync(values, window, cx);
         }
         let width = f32::from(window.viewport_size().width) - 244.;
+        if !matches!(self.overlay, Some(Overlay::Reader(..))) {
+            self.close_article();
+        }
+        self.bitmaps.sweep(window, cx);
         let down = self.engine_failure.is_some();
         let body = if down {
             self.engine_down(cx).into_any_element()
