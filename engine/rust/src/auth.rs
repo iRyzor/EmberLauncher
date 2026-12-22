@@ -181,6 +181,82 @@ fn profile_path(root: &Path) -> PathBuf {
 pub fn has_profile(installation: &Installation) -> bool {
     profile_path(&installation.root).exists()
 }
+/// Caller detail and version suffix of the official client installed in the prefix.
+fn installed_profile(installation: &Installation) -> Result<(String, String)> {
+    let exe = installation.root.join("STOVE/STOVE.exe");
+    require(
+        fs::hash_path(&exe, false)? == PROFILE,
+        "errors.protocol.profileNeedsRevalidation",
+    )?;
+    let reg = fs::directory(&installation.prefix, false)?;
+    let file = fs::open(&reg, "user.reg", false, false)?;
+    let mut section = String::new();
+    let mut matches = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let mut line = line?;
+        if let Some(stripped) = line.strip_prefix('[') {
+            section = stripped
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .replace("\\\\", "\\")
+                .to_lowercase();
+        }
+        if section == r"software\sgup" && line.starts_with("\"CallerDetail\"=") {
+            let val = line
+                .trim()
+                .strip_prefix("\"CallerDetail\"=\"")
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or("");
+            require(
+                val.len() == 40
+                    && val
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                "errors.protocol.callerDetailFormat",
+            )?;
+            matches.push(val.to_owned());
+        }
+        line.zeroize();
+    }
+    require(matches.len() == 1, "errors.protocol.callerDetailNotUnique")?;
+    let caller = matches.remove(0);
+    let data = fs::read(&exe, 512 * 1024 * 1024)?;
+    fn number(data: &[u8], offset: usize, len: usize) -> Result<usize> {
+        let slice = data
+            .get(offset..offset + len)
+            .ok_or_else(|| Error::new("errors.protocol.invalidPeProfile"))?;
+        Ok(slice
+            .iter()
+            .enumerate()
+            .fold(0usize, |v, (i, b)| v | ((*b as usize) << (i * 8))))
+    }
+    let pe = number(&data, 0x3c, 4)?;
+    let count = number(&data, pe + 6, 2)?;
+    let sections = pe + 24 + number(&data, pe + 20, 2)?;
+    let mut chunks = Vec::new();
+    for rva in [0x34e7a80, 0x34e7c10, 0x34e78b0, 0x34e78a0] {
+        let mut found = false;
+        for i in 0..count {
+            let e = sections + 40 * i;
+            let address = number(&data, e + 12, 4)?;
+            let size = number(&data, e + 16, 4)?;
+            let offset = number(&data, e + 20, 4)?;
+            if address <= rva && rva + 16 <= address + size {
+                chunks.extend_from_slice(
+                    data.get(offset + rva - address..offset + rva - address + 16)
+                        .ok_or_else(|| Error::new("errors.protocol.invalidPeProfile"))?,
+                );
+                found = true;
+                break;
+            }
+        }
+        require(found, "errors.protocol.versionConstantNotFound")?;
+    }
+    let suffix = String::from_utf8(chunks)
+        .map_err(|_| Error::new("errors.protocol.invalidVersionProfile"))?;
+    Ok((caller, suffix))
+}
 pub fn profile(installation: &Installation) -> Result<Profile> {
     let path = profile_path(&installation.root);
     let value = if path.exists() {
@@ -188,88 +264,14 @@ pub fn profile(installation: &Installation) -> Result<Profile> {
     } else {
         let bootstrap: Value =
             serde_json::from_str(include_str!("../../runtime/bootstrap-profile.json"))?;
-        let mut caller = String::new();
-        let mut suffix = text(&bootstrap, "version_suffix");
-        let exe = installation.root.join("STOVE/STOVE.exe");
-        let registry = installation.prefix.join("user.reg");
-        if exe.is_file() && registry.is_file() {
-            require(
-                fs::hash_path(&exe, false)? == PROFILE,
-                "errors.protocol.profileNeedsRevalidation",
-            )?;
-            let reg = fs::directory(&installation.prefix, false)?;
-            let file = fs::open(&reg, "user.reg", false, false)?;
-            let mut section = String::new();
-            let mut matches = Vec::new();
-            for line in BufReader::new(file).lines() {
-                let mut line = line?;
-                if let Some(stripped) = line.strip_prefix('[') {
-                    section = stripped
-                        .split(']')
-                        .next()
-                        .unwrap_or("")
-                        .replace("\\\\", "\\")
-                        .to_lowercase();
-                }
-                if section == r"software\sgup" && line.starts_with("\"CallerDetail\"=") {
-                    let val = line
-                        .trim()
-                        .strip_prefix("\"CallerDetail\"=\"")
-                        .and_then(|v| v.strip_suffix('"'))
-                        .unwrap_or("");
-                    require(
-                        val.len() == 40
-                            && val
-                                .bytes()
-                                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-                        "errors.protocol.callerDetailFormat",
-                    )?;
-                    matches.push(val.to_owned());
-                }
-                line.zeroize();
-            }
-            require(matches.len() == 1, "errors.protocol.callerDetailNotUnique")?;
-            caller = matches.remove(0);
-            let data = fs::read(&exe, 512 * 1024 * 1024)?;
-            fn number(data: &[u8], offset: usize, len: usize) -> Result<usize> {
-                let slice = data
-                    .get(offset..offset + len)
-                    .ok_or_else(|| Error::new("errors.protocol.invalidPeProfile"))?;
-                Ok(slice
-                    .iter()
-                    .enumerate()
-                    .fold(0usize, |v, (i, b)| v | ((*b as usize) << (i * 8))))
-            }
-            let pe = number(&data, 0x3c, 4)?;
-            let count = number(&data, pe + 6, 2)?;
-            let sections = pe + 24 + number(&data, pe + 20, 2)?;
-            let mut chunks = Vec::new();
-            for rva in [0x34e7a80, 0x34e7c10, 0x34e78b0, 0x34e78a0] {
-                let mut found = false;
-                for i in 0..count {
-                    let e = sections + 40 * i;
-                    let address = number(&data, e + 12, 4)?;
-                    let size = number(&data, e + 16, 4)?;
-                    let offset = number(&data, e + 20, 4)?;
-                    if address <= rva && rva + 16 <= address + size {
-                        chunks.extend_from_slice(
-                            data.get(offset + rva - address..offset + rva - address + 16)
-                                .ok_or_else(|| Error::new("errors.protocol.invalidPeProfile"))?,
-                        );
-                        found = true;
-                        break;
-                    }
-                }
-                require(found, "errors.protocol.versionConstantNotFound")?;
-            }
-            suffix = String::from_utf8(chunks)
-                .map_err(|_| Error::new("errors.protocol.invalidVersionProfile"))?;
-        }
-        if caller.is_empty() {
+        // A STOVE client Ember does not know (updated, partly removed) is not an obstacle:
+        // the profile is then generated, as on a computer without STOVE.
+        let (caller, suffix) = installed_profile(installation).unwrap_or_else(|_| {
             let mut random = [0u8; 20];
             rand::rngs::OsRng.fill_bytes(&mut random);
-            caller = random.iter().map(|b| format!("{b:02x}")).collect();
-        }
+            let caller = random.iter().map(|b| format!("{b:02x}")).collect();
+            (caller, text(&bootstrap, "version_suffix"))
+        });
         let value = json!({"profile_hash":PROFILE,"caller_detail":caller,"version_suffix":suffix});
         fs::atomic_json(&path, &value)?;
         value

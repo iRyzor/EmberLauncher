@@ -129,9 +129,13 @@ test("every catalog key is referenced by the UI or the engine", () => {
       .filter((file) => extension.test(file))
       .map((file) => readFileSync(new URL(file, folder), "utf8"))
       .join("\n");
+  const native = ["", "model/", "shell/", "views/"].map((folder) =>
+    read(new URL(`../desktop/src/${folder}`, import.meta.url), /\.rs$/),
+  );
   const used =
     sources.map((s) => s.text).join("\n") +
-    read(new URL("../src/", import.meta.url), /\.tsx?$/);
+    read(new URL("../src/", import.meta.url), /\.tsx?$/) +
+    native.join("\n");
   for (const key of Object.keys(en)) {
     // Enumerated ids are translated by prefix (`labelFor`).
     if (/^(news\.category|updates\.action)\./.test(key)) continue;

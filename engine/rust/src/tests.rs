@@ -1,4 +1,5 @@
 use super::*;
+mod flows;
 use md5::{Digest, Md5};
 use serde_json::json;
 use std::{
@@ -1308,6 +1309,8 @@ fn unknown_missing_and_news_only_game_ids_are_refused() {
         "uninstall",
         "prepare_dependencies",
         "settings",
+        "update",
+        "open_folder",
     ] {
         for (payload, key) in [
             (json!({}), "errors.games.unknown"),
@@ -1912,4 +1915,17 @@ fn sdk_status_reports_tested_from_the_catalog_or_a_local_confirmation() {
         fs::json(&confirmations).unwrap(),
         json!({"games":{"synthetic":[changed.hash]}})
     );
+}
+#[test]
+fn unknown_stove_client_never_blocks_the_profile() {
+    let f = fixture();
+    *install::TEST_LOCATION.lock().unwrap() = Some(f.temp.path().join("private"));
+    std::fs::create_dir_all(f.i.root.join("STOVE")).unwrap();
+    std::fs::write(f.i.root.join("STOVE/STOVE.exe"), b"a newer client").unwrap();
+    std::fs::write(f.i.prefix.join("user.reg"), b"[Software\\\\SGUP]\n").unwrap();
+    let first = auth::profile(&f.i).unwrap();
+    assert_eq!(first.caller.len(), 40);
+    // The generated identity is kept.
+    assert_eq!(auth::profile(&f.i).unwrap().caller, first.caller);
+    *install::TEST_LOCATION.lock().unwrap() = None;
 }

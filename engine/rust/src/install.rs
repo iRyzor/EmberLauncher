@@ -191,6 +191,10 @@ pub fn extra_env() -> Vec<(String, String)> {
 pub fn game_override(settings: &Value, id: &str, key: &str) -> Option<String> {
     settings["games"][id][key].as_str().map(String::from)
 }
+/// Whether updates for a game are downloaded automatically.
+pub fn auto_update(settings: &Value, id: &str) -> bool {
+    settings["games"][id]["auto_update"] == true
+}
 /// The environment a game runs with: its own override, else the global default.
 pub fn env_for(id: &str) -> Vec<(String, String)> {
     let settings = settings();
@@ -203,6 +207,16 @@ pub fn env_for(id: &str) -> Vec<(String, String)> {
 /// override and `null` (or an empty runner) removes it so the global default applies again.
 pub fn save_game_overrides(id: &str, overrides: &Value) -> Result<()> {
     let mut value = settings();
+    match overrides.get("auto_update") {
+        None => {}
+        Some(Value::Bool(true)) => value["games"][id]["auto_update"] = json!(true),
+        Some(Value::Bool(false) | Value::Null) => {
+            if let Some(game) = value["games"][id].as_object_mut() {
+                game.remove("auto_update");
+            }
+        }
+        Some(_) => return Err(Error::new("errors.request.invalid")),
+    }
     for key in ["runner", "env"] {
         let Some(item) = overrides.get(key) else {
             continue;

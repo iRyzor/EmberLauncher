@@ -20,6 +20,8 @@ The system credential manager does not protect against malicious software alread
 
 Settings contain installation paths and preferences. The system timezone and regional locale supply connection metadata automatically. Cached downloads and official news are stored locally. Ember contacts STOVE services to authenticate, download game files and fetch public news.
 
+Play time, the activity history and which news you have read are stored only on your computer and are never sent anywhere. News images are cached locally (up to 200 MiB).
+
 ## Sharing an issue
 
 Never publish QR codes, tokens, cookies, credential-store contents, raw authentication traffic or registry exports. Review logs and screenshots for personal information and local paths before uploading them. See [Security reporting](../SECURITY.md) for handling a suspected credential exposure.

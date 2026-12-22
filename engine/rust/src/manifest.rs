@@ -65,7 +65,7 @@ pub fn fetch(game: &Game, version: u64, location: Option<&str>) -> Result<Vec<u8
         .build()
         .map_err(|_| Error::new("errors.manifest.downloadFailed"))?;
     let response = client
-        .get(url)
+        .get(crate::outbound(url))
         .send()
         .map_err(|_| Error::new("errors.manifest.downloadFailed"))?;
     require(

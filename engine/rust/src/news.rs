@@ -2,7 +2,7 @@
 use crate::{
     fs,
     games::{self, Game, News},
-    install, msg, require, Error, Result,
+    install, msg, news_read, require, Error, Result,
 };
 use serde_json::{json, Value};
 use std::{
@@ -248,6 +248,40 @@ fn valid_cache(n: Source, v: &Value, id: Option<u64>) -> bool {
                     .is_some_and(|items| items.len() <= 24 && items.iter().all(valid_item))
         }
 }
+/// Also allows the static host STOVE uses for some artwork; only the image cache uses it.
+pub(crate) fn download_url(value: &str) -> Option<String> {
+    image_url(value).or_else(|| {
+        let url = reqwest::Url::parse(value).ok()?;
+        (url.scheme() == "https"
+            && url.host_str() == Some("static-pubcomm.onstove.com")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none())
+        .then(|| url.to_string())
+    })
+}
+/// Ids of the feed currently known for a game, from memory or the disk cache.
+pub(crate) fn feed_ids(game: &Game) -> Vec<u64> {
+    let ids = |v: &Value| -> Vec<u64> {
+        v["items"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|i| i["id"].as_u64()).collect())
+            .unwrap_or_default()
+    };
+    let memory = STORE.get().and_then(|store| {
+        let state = store.lock().ok()?;
+        let entry = state.entries.get(&store_key(&game.id, "feed"))?;
+        entry.value.as_ref().map(ids)
+    });
+    memory.unwrap_or_else(|| {
+        fs::json(&cache_path(&game.id, "feed"))
+            .ok()
+            .zip(source_of(game))
+            .filter(|(v, n)| valid_cache(*n, v, None))
+            .map(|(v, _)| ids(&v))
+            .unwrap_or_default()
+    })
+}
 /// Returns immediately. Network operations run outside both engine and store locks.
 pub fn request(payload: &Value) -> Value {
     let Some(game) = payload["game_id"].as_str().and_then(games::get) else {
@@ -353,7 +387,12 @@ fn request_game(game: &'static Game, payload: &Value) -> Value {
             }
         });
     }
-    json!({"news":e.value,"loading":e.loading,"error":e.error,"cached":e.value.is_some() && e.loading})
+    let mut result = json!({"news":e.value,"loading":e.loading,"error":e.error,"cached":e.value.is_some() && e.loading});
+    drop(state);
+    if id.is_none() && result["news"].is_object() {
+        result["unread"] = json!(news_read::annotate(&game.id, &mut result["news"]));
+    }
+    result
 }
 #[cfg(test)]
 mod tests {

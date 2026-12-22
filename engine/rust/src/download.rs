@@ -82,7 +82,7 @@ pub fn stage(
         }
         progress(offset, total);
         let mut request = client
-            .get(package_url(game, item)?)
+            .get(crate::outbound(package_url(game, item)?))
             .header("Accept-Encoding", "identity");
         if offset > 0 {
             request = request.header("Range", format!("bytes={offset}-"));
