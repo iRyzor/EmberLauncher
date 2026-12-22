@@ -1404,6 +1404,7 @@ dependencies = [
  "ammonia",
  "base64 0.22.1",
  "chrono",
+ "embed-resource",
  "futures",
  "gpui-kit",
  "image",
