@@ -1,7 +1,7 @@
 """Build the standalone production Rust engine.
 
-By default the engine lands in `src-tauri/engine`, where the desktop debug
-builds, the tests and the Tauri shell look for it.
+By default the engine lands in `engine/bin`, where debug builds of
+the app and the tests look for it.
 """
 import argparse
 import os
@@ -24,7 +24,7 @@ def build(output=None, target=None):
     subprocess.run(command, cwd=root, check=True)
 
     suffix = ".exe" if (("windows" in target) if target else sys.platform == "win32") else ""
-    destination = Path(output or root / "src-tauri/engine") / ("stove-engine" + suffix)
+    destination = Path(output or root / "engine/bin") / ("stove-engine" + suffix)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".new")
     shutil.copy2(built / "release" / ("ember-engine" + suffix), temporary)

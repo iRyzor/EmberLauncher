@@ -6,13 +6,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from stove_linux.manifest import repair_plan
 
 ROOT=Path(__file__).resolve().parents[1]
 # The engine reads game data from the compiled-in catalog; so do these checks.
 GAME=json.loads((ROOT/'games/catalog.json').read_text(encoding='utf-8'))['games'][0]
-BINARY=Path(os.environ['EMBER_TEST_ENGINE']) if os.environ.get('EMBER_TEST_ENGINE') else ROOT/'src-tauri/engine'/('stove-engine.exe' if sys.platform=='win32' else 'stove-engine')
+BINARY=Path(os.environ['EMBER_TEST_ENGINE']) if os.environ.get('EMBER_TEST_ENGINE') else ROOT/'engine/bin'/('stove-engine.exe' if sys.platform=='win32' else 'stove-engine')
 
 
 def environment(folder):
@@ -36,7 +37,7 @@ class RustEngineTests(unittest.TestCase):
     def test_packaged_runtime_identifies_as_rust(self):
         result=subprocess.run([str(BINARY),'--version'],text=True,encoding="utf-8",capture_output=True,timeout=10)
         self.assertEqual(result.returncode,0)
-        self.assertEqual(result.stdout.strip(),f"ember-engine {json.loads((ROOT/'package.json').read_text())['version']} rust")
+        self.assertEqual(result.stdout.strip(),f"ember-engine {tomllib.loads((ROOT/'engine/rust/Cargo.toml').read_text(encoding='utf-8'))['package']['version']} rust")
 
     def test_missing_library_unknown_action_and_shutdown(self):
         with tempfile.TemporaryDirectory() as folder:

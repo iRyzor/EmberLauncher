@@ -16,7 +16,6 @@ import hashlib
 import io
 import json
 import re
-import shutil
 import subprocess
 import sys
 import urllib.error
@@ -26,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "games/catalog.json"
-LOCALES = [ROOT / "src/locales/en.json", ROOT / "src/locales/es.json"]
+LOCALES = [ROOT / "locales/en.json", ROOT / "locales/es.json"]
 API = "https://api.onstove.com"
 HEADERS = {"Accept": "application/json", "caller-id": "storee-cp", "X-Nation": "US", "X-Lang": "EN"}
 STAFF_GRADES = ("official", "manager")
@@ -546,7 +545,7 @@ def _inline(value):
 
 
 def dump_json(value, level=0, prefix_width=0, width=80):
-    """2-space JSON in prettier's style: a value that fits on its line stays on one line."""
+    """2-space JSON: a value that fits on its line stays on one line."""
     pad = "  " * level
     one = _inline(value)
     if not isinstance(value, (dict, list)) or len(one) + len(pad) + prefix_width <= width and level > 0:
@@ -561,23 +560,15 @@ def dump_json(value, level=0, prefix_width=0, width=80):
     return "[\n" + ",\n".join(rows) + f"\n{pad}]"
 
 
-def write_catalog(path, catalog, log):
+def write_catalog(path, catalog):
     path.write_text(dump_json(catalog) + "\n", encoding="utf-8")
-    npx = shutil.which("npx")
-    if not npx:
-        log("npx not found; run `npx prettier --write games/catalog.json` before committing")
-        return
-    result = subprocess.run([npx, "--no-install", "prettier", "--write", str(path)], cwd=ROOT,
-                            capture_output=True, text=True)
-    if result.returncode:
-        log("prettier failed; run `npx prettier --write games/catalog.json` before committing")
 
 
 # ---------------------------------------------------------------- engine / manifest retrieval
 
 def default_engine():
     for rel in ("engine/rust/target/release/ember-engine", "engine/rust/target/debug/ember-engine",
-                "src-tauri/engine/stove-engine"):
+                "engine/bin/stove-engine"):
         p = ROOT / rel
         if p.is_file():
             return p
@@ -616,10 +607,10 @@ def checklist(entry, news, runtimes, notes, existing, missing_locale):
     for category in sorted({b["category"] for b in news["boards"]}):
         for lang, missing in missing_locale.items():
             if f"news.category.{category}" in missing:
-                items.append(f"add `news.category.{category}` to src/locales/{lang}.json")
+                items.append(f"add `news.category.{category}` to locales/{lang}.json")
     brand = entry["brand"]
     if not brand.get("artwork"):
-        items.append("brand has no artwork (add a file under public/ and `artwork`)")
+        items.append("brand has no artwork (add a file under assets/ and `artwork`)")
     if not brand.get("tagline"):
         items.append("brand has no tagline (needs both en and es)")
     if brand.get("publisher") == "STOVE" and not existing:
@@ -708,7 +699,7 @@ def run(args, log=print):
         log(json.dumps(entry, indent=2, ensure_ascii=False))
     else:
         result = upsert(catalog, entry)
-        write_catalog(CATALOG, catalog, log)
+        write_catalog(CATALOG, catalog)
         log(f"{result} {game_id} in games/catalog.json")
     log("Checklist:")
     for item in checklist(entry, news, runtimes, notes, existing, missing):

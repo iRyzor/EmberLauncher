@@ -260,7 +260,7 @@ pub fn discover() -> (PathBuf, PathBuf) {
     };
     let engine = std::env::var_os("EMBER_DEV_ENGINE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| repo.join("src-tauri/engine").join(name));
+        .unwrap_or_else(|| repo.join("engine/bin").join(name));
     (engine, repo.join("engine/native/pipe-bridge.exe"))
 }
 

@@ -12,7 +12,7 @@ fn main() {
         let Some(art) = game["brand"]["artwork"].as_str() else {
             continue;
         };
-        let file = root.join("public").join(art.trim_start_matches('/'));
+        let file = root.join("assets").join(art.trim_start_matches('/'));
         println!("cargo:rerun-if-changed={}", file.display());
         table.push_str(&format!("    ({art:?}, include_bytes!({file:?})),\n"));
     }

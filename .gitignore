@@ -1,7 +1,4 @@
-node_modules/
-dist/
-src-tauri/target/
-src-tauri/engine/
+engine/bin/
 .engine-build/
 tests/oracles/.venv/
 **/__pycache__/
@@ -16,16 +13,12 @@ tests/oracles/runtime/*.dylib
 release/
 .ruff_cache/
 .pytest_cache/
-*.tsbuildinfo
 *.log
 .env
 .env.*
 !.env.example
 .DS_Store
 Thumbs.db
-
-# Esquemas generados por Tauri
-src-tauri/gen/
 
 .validation-runs/
 

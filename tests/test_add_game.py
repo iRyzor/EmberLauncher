@@ -301,7 +301,7 @@ class CatalogWrite(unittest.TestCase):
         old = {"id": "fake", "stove_id": SID, "title": "T", "brand": {"publisher": "P", "hero": ["T"]}, "extra": 1}
         self.assertEqual(ag.build_entry(old, "fake", SID, "T", {}, None, False)["extra"], 1)
 
-    def test_dump_matches_prettier_style(self):
+    def test_dump_keeps_short_values_inline(self):
         text = ag.dump_json({"games": [{"id": "a", "hero": ["A", "B"], "o": {"k": 1}}]})
         self.assertIn('"hero": ["A", "B"]', text)
         self.assertIn('"o": { "k": 1 }', text)
@@ -332,7 +332,7 @@ class EndToEnd(unittest.TestCase):
                                          manifest_url=url, engine=None, folder=None, dry_run=False)
             with mock.patch.object(ag, "CATALOG", cat), mock.patch.object(ag, "api_json", fake_api), \
                     mock.patch.object(ag, "sample_board", lambda i: posts[i]), \
-                    mock.patch.object(ag, "http_get", fake_get), mock.patch.object(ag.shutil, "which", lambda n: None):
+                    mock.patch.object(ag, "http_get", fake_get):
                 lines = []
                 ag.run(args, lines.append)
             games = json.loads(cat.read_text())["games"]

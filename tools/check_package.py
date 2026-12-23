@@ -8,7 +8,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 name = "stove-engine.exe" if sys.platform == "win32" else "stove-engine"
 # Optionally the folder holding a built engine; the default is the local build.
-folder_with_engine = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / "src-tauri/engine"
+folder_with_engine = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / "engine/bin"
 with tempfile.TemporaryDirectory(prefix="ember-package-check-") as folder:
     temporary = Path(folder)
     env = dict(os.environ)

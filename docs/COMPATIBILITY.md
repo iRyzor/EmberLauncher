@@ -4,9 +4,9 @@ Ember's desktop interface and the game's runtime have separate requirements. Cha
 
 | Platform | Launcher | Game | Validation |
 | --- | --- | --- | --- |
-| Linux x86_64 | GTK3 / WebKitGTK 4.1 | Wine | Game sign-in, fresh installation and game control tested on Linux |
-| Windows x64 | WebView2 | Native Windows executable | Cross-compiled packages and engine tests under Wine; desktop and game on Windows hardware still pending |
-| macOS | WKWebView | Compatible Wine environment required | Experimental; no current release package or confirmed desktop/game test |
+| Linux x86_64 | Native (Vulkan or OpenGL, X11 or Wayland) | Wine | Game sign-in, fresh installation and game control tested on Linux |
+| Windows x64 | Native (DirectX) | Native Windows executable | Cross-compiled packages and engine tests under Wine; desktop and game on Windows hardware still pending |
+| macOS | Native (Metal) | Compatible Wine environment required | Experimental; no current release package or confirmed desktop/game test |
 
 ## Current download packages
 
@@ -14,7 +14,7 @@ Linux CI builds target Ubuntu 22.04 (glibc 2.35 or newer), with AppImage startup
 
 The retained `v0.10.0` Linux packages were built locally and require **glibc 2.44 or newer**. They are not validated for older distributions, including Ubuntu 22.04 or Debian 12. AppImage still requires a compatible glibc and the required host libraries.
 
-Windows packages are unsigned. The NSIS installer can download the official WebView2 bootstrapper. The portable ZIP requires WebView2 to be installed already and must be extracted in full.
+Windows packages are unsigned. The NSIS installer can download the official WebView2 bootstrapper. The games need WebView2, so with the portable ZIP it must be installed already. Extract the ZIP in full.
 
 New source changes are not included in an existing release unless new artifacts are published. Check the release notes before downloading. GitHub Actions produces new packages; the configured CI platform matrix does not itself prove game compatibility.
 

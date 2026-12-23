@@ -53,8 +53,6 @@ fn run() -> Result<()> {
     }
     let mut root = None;
     let mut helper = None;
-    let mut http = None;
-    let mut key = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let name = arg.to_string_lossy();
@@ -64,15 +62,6 @@ fn run() -> Result<()> {
         match name.as_ref() {
             "--root" => root = Some(PathBuf::from(value)),
             "--helper" => helper = Some(PathBuf::from(value)),
-            "--http" => {
-                http = Some(
-                    value
-                        .to_string_lossy()
-                        .parse::<u16>()
-                        .map_err(|_| Error::new("errors.request.invalidPort"))?,
-                )
-            }
-            "--key" => key = Some(value.to_string_lossy().to_string()),
             _ => return Err(Error::new("errors.request.argumentNotAllowed")),
         }
     }
@@ -84,88 +73,30 @@ fn run() -> Result<()> {
             .join("../native/pipe-bridge.exe")
     });
     let engine = Arc::new(Mutex::new(Engine::new(root, helper)));
-    if let Some(port) = http {
-        let key = key.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-        require(
-            !key.is_empty()
-                && key.len() <= 256
-                && key
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
-            "errors.request.invalidPreviewKey",
-        )?;
-        let server = tiny_http::Server::http(("127.0.0.1", port))
-            .map_err(|_| Error::new("errors.request.previewFailed"))?;
-        for mut request in server.incoming_requests() {
-            let host = request
-                .headers()
-                .iter()
-                .find(|h| h.field.equiv("Host"))
-                .map(|h| h.value.as_str())
-                .unwrap_or("");
-            let origin = request
-                .headers()
-                .iter()
-                .find(|h| h.field.equiv("Origin"))
-                .map(|h| h.value.as_str())
-                .unwrap_or("");
-            let valid = request.method() == &tiny_http::Method::Post
-                && matches!(origin, "http://127.0.0.1:5178" | "http://localhost:5178")
-                && (host == format!("127.0.0.1:{port}") || host == "127.0.0.1:5178")
-                && request.url() == format!("/{key}");
-            if !valid {
-                let _ = request.respond(tiny_http::Response::empty(403));
-                continue;
-            }
-            if !request.body_length().is_some_and(|s| s > 0 && s < 16384) {
-                let _ = request.respond(tiny_http::Response::empty(400));
-                continue;
-            }
-            let mut bytes = Vec::new();
-            let result = if request
-                .as_reader()
-                .take(16384)
-                .read_to_end(&mut bytes)
-                .is_ok()
-            {
-                dispatch(&engine, &bytes)
-            } else {
-                json!({"error":msg("errors.request.invalid")})
-            };
-            let raw = serde_json::to_vec(&result)?;
-            let response = tiny_http::Response::from_data(raw)
-                .with_header(
-                    tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
-                )
-                .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap());
-            let _ = request.respond(response);
+    let input = std::io::stdin();
+    let mut input = input.lock();
+    let output = std::io::stdout();
+    let mut output = output.lock();
+    loop {
+        let mut line = Vec::new();
+        let size = Read::by_ref(&mut input)
+            .take(16385)
+            .read_until(b'\n', &mut line)?;
+        if size == 0 {
+            break;
         }
-    } else {
-        let input = std::io::stdin();
-        let mut input = input.lock();
-        let output = std::io::stdout();
-        let mut output = output.lock();
-        loop {
-            let mut line = Vec::new();
-            let size = Read::by_ref(&mut input)
-                .take(16385)
-                .read_until(b'\n', &mut line)?;
-            if size == 0 {
-                break;
-            }
-            if size > 16384 {
-                break;
-            }
-            let shutdown = serde_json::from_slice::<Value>(&line)
-                .ok()
-                .is_some_and(|v| v["action"] == "shutdown");
-            let result = dispatch(&engine, &line);
-            serde_json::to_writer(&mut output, &result)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
-            if shutdown {
-                break;
-            }
+        if size > 16384 {
+            break;
+        }
+        let shutdown = serde_json::from_slice::<Value>(&line)
+            .ok()
+            .is_some_and(|v| v["action"] == "shutdown");
+        let result = dispatch(&engine, &line);
+        serde_json::to_writer(&mut output, &result)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
+        if shutdown {
+            break;
         }
     }
     if let Ok(mut engine) = engine.lock() {

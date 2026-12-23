@@ -18,8 +18,8 @@ fn catalog(lang: Lang) -> &'static Catalog {
     static EN: OnceLock<Catalog> = OnceLock::new();
     static ES: OnceLock<Catalog> = OnceLock::new();
     let (cell, raw) = match lang {
-        Lang::En => (&EN, include_str!("../../src/locales/en.json")),
-        Lang::Es => (&ES, include_str!("../../src/locales/es.json")),
+        Lang::En => (&EN, include_str!("../../locales/en.json")),
+        Lang::Es => (&ES, include_str!("../../locales/es.json")),
     };
     cell.get_or_init(|| serde_json::from_str(raw).expect("invalid locale catalog"))
 }

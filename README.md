@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="public/ember.svg" width="64" alt="Ember logo" />
+  <img src="assets/ember.svg" width="64" alt="Ember logo" />
   <h1>Ember Launcher</h1>
   <p>A standalone alternative STOVE launcher for Linux and Windows.</p>
   <p>Currently supports <strong>Chaos Zero Nightmare</strong>; Epic Seven is experimental (installs and launches in our tests, but uses the XIGNCODE3 anti-cheat).</p>
@@ -8,15 +8,18 @@
 
 ![Chaos Zero Nightmare in Ember](docs/screenshots/game.png)
 
-<sub>Screenshots show the current development interface. Existing release packages may look slightly different.</sub>
+<sub>Screenshots show the current development interface with sample play data. Release 0.10.5 and earlier look different.</sub>
 
 ## What you can do
 
 - **Play without the official launcher.** Start Chaos Zero Nightmare and close your running game directly from Ember.
 - **Sign in with QR.** Approve access in the official STOVE mobile app. Ember never asks for your password.
 - **Keep your session.** Optional “Remember me” uses your operating system's credential store.
-- **Manage your installation.** Install the game, check for updates, repair files, resume downloads, or move an installation to the trash.
-- **Read official news.** Browse STOVE announcements inside the launcher, with an in-app reader.
+- **Update and play in one click.** Ember downloads, verifies and applies the update, then opens the game. If an update fails you can still play the installed version.
+- **Manage your installation.** Install the game, verify and repair files, resume downloads, choose a Wine or Proton build per game, or move an installation to the trash.
+- **Keep track.** See your play time and a history of sessions, updates and checks, stored only on your computer.
+- **Find anything.** Press `Ctrl+K` to search games, actions and news.
+- **Read official news.** Browse STOVE announcements with unread markers and an in-app reader.
 - **Choose your language.** English and Spanish are available. News posts retain their original language.
 
 ## Get started
@@ -36,11 +39,11 @@ Ember downloads the official startup files. The game downloads its additional co
 | Windows x64 | Setup `.exe`, portable `.zip` | Experimental; testing on Windows hardware is pending |
 | macOS | No current package | Experimental source support |
 
-Linux CI packages target **Ubuntu 22.04 (glibc 2.35 or newer)** and require GTK3, WebKitGTK 4.1 and Wine. CI checks AppImage startup on Ubuntu 22.04 and Debian 12; see each release's notes for completed checks. An AppImage does not remove the glibc requirement. The older, locally built **v0.10.0** packages require glibc 2.44 or newer.
+Linux CI packages target **Ubuntu 22.04 (glibc 2.35 or newer)** and require Wine, a graphics driver with Vulkan or OpenGL, and an X11 or Wayland desktop. GTK and WebKitGTK are no longer needed. CI checks AppImage startup on Ubuntu 22.04 and Debian 12; see each release's notes for completed checks. An AppImage does not remove the glibc requirement. The older, locally built **v0.10.0** packages require glibc 2.44 or newer.
 
-Windows needs **Microsoft Edge WebView2 Runtime**. The setup installer can download it when needed. Portable packages must be extracted in full; keep the executable, engine and native helpers together. Current Windows builds are unsigned.
+On Windows the games need **Microsoft Edge WebView2 Runtime**; Ember itself does not. The setup installer can download it when needed. Portable packages must be extracted in full; keep the executable, engine and native helpers together. Current Windows builds are unsigned.
 
-You do not need Python or Node.js to run a downloaded package. See [compatibility](docs/COMPATIBILITY.md) for the current limits.
+You do not need Rust or Python to run a downloaded package. See [compatibility](docs/COMPATIBILITY.md) for the current limits.
 
 ## A library built around your game
 
@@ -56,7 +59,7 @@ Your password is never collected. Session tokens remain in Ember's private engin
 
 ## Development
 
-Built with **Rust, Tauri 2, React and TypeScript**. See [Building](docs/BUILDING.md) for prerequisites and commands, and [Contributing](CONTRIBUTING.md) for useful bug reports and changes.
+Built with **Rust** and [GPUI](https://www.gpui.rs/) through [GPUI Kit](https://github.com/longbridge/gpui-kit). See [Building](docs/BUILDING.md) for prerequisites and commands, and [Contributing](CONTRIBUTING.md) for useful bug reports and changes.
 
 Developed by [Ryzor](https://github.com/iRyzor).
 

@@ -165,7 +165,7 @@ def portable_tree(stage, launcher, resources, notices, windows):
     shutil.copytree(resources, folder, dirs_exist_ok=True)
     shutil.copytree(notices, folder / "licenses")
     # Explicit allowlist: nothing else from the source tree is published.
-    for name in ("README.md", "CONTRIBUTING.md", "SECURITY.md", "public/ember.svg",
+    for name in ("README.md", "CONTRIBUTING.md", "SECURITY.md", "assets/ember.svg",
                  "docs/COMPATIBILITY.md", "docs/PRIVACY.md", "docs/BUILDING.md",
                  "docs/screenshots/game.png", "docs/screenshots/library.png"):
         copy(root / name, folder / name)

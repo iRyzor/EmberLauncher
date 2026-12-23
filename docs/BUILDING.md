@@ -5,7 +5,6 @@
 - A current stable Rust toolchain.
 - Linux: `pkg-config`, `libfontconfig-dev`, `libxcb1-dev`, `libxkbcommon-dev` and `libxkbcommon-x11-dev` (or your distribution's equivalents).
 - Windows: the Visual Studio C++ build tools and a Windows SDK.
-- Node.js 22 and npm, for some of the tests.
 - Python 3 and `uv` for development tools and test oracles; they are not included in the shipped application.
 - Wine on Linux for running the game. Building the interface does not require a STOVE account or a game installation.
 
@@ -20,7 +19,7 @@ python tools/build_engine.py
 cargo run --locked --manifest-path desktop/Cargo.toml
 ```
 
-`build_engine.py` puts the engine in `src-tauri/engine/`, where debug builds of the app and the tests look for it.
+`build_engine.py` puts the engine in `engine/bin/`, where debug builds of the app and the tests look for it.
 
 ## Checks
 
@@ -28,10 +27,11 @@ cargo run --locked --manifest-path desktop/Cargo.toml
 cargo fmt --manifest-path desktop/Cargo.toml --check
 cargo clippy --locked --all-targets --manifest-path desktop/Cargo.toml -- -D warnings
 cargo test --locked --manifest-path desktop/Cargo.toml
-npm ci
-npm run test:ui
+cargo test --locked --manifest-path engine/native-protocol/Cargo.toml
+cargo test --locked --manifest-path engine/rust/Cargo.toml -- --test-threads=1
 uv sync --project tests/oracles --python 3.11 --locked
-npm run test:engine
+uv run --project tests/oracles python tools/build_oracles.py
+uv run --project tests/oracles python tools/run_checks.py
 ```
 
 The optional credential-store diagnostic is ignored by default. It uses a separate synthetic entry, never an account credential:

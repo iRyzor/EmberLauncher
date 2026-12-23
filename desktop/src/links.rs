@@ -1,5 +1,4 @@
 //! Allowlists for everything that leaves the app, and news HTML sanitising.
-//! The rules mirror src-tauri/src/main.rs and src/newsContent.ts.
 
 use crate::model::catalog::Game;
 use std::{
