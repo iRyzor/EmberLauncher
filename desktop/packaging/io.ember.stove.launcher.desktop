@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Ember Launcher
+Comment=Independent launcher for STOVE games
+Exec=ember-launcher
+Icon=ember-launcher
+Terminal=false
+Categories=Game;
+StartupWMClass=io.ember.stove.launcher

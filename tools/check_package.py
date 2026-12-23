@@ -7,6 +7,8 @@ import sys
 import tempfile
 root = Path(__file__).resolve().parents[1]
 name = "stove-engine.exe" if sys.platform == "win32" else "stove-engine"
+# Optionally the folder holding a built engine; the default is the local build.
+folder_with_engine = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / "engine/bin"
 with tempfile.TemporaryDirectory(prefix="ember-package-check-") as folder:
     temporary = Path(folder)
     env = dict(os.environ)
@@ -14,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix="ember-package-check-") as folder:
         env[name_env] = str(temporary / name_env.lower())
     for kind in ("CONFIG","CACHE","DATA"):
         env[f"EMBER_{kind}_DIR"] = str(temporary / kind.lower())
-    result = subprocess.run([str(root / "src-tauri/engine" / name), "--root", str(temporary / "missing-library"), "--helper", str(root / "engine/native/pipe-bridge.exe")], input='{"action":"state"}\n{"action":"shutdown"}\n', text=True, capture_output=True, env=env, timeout=30)
+    result = subprocess.run([str(folder_with_engine / name), "--root", str(temporary / "missing-library"), "--helper", str(root / "engine/native/pipe-bridge.exe")], input='{"action":"state"}\n{"action":"shutdown"}\n', text=True, capture_output=True, env=env, timeout=30)
     if result.returncode:
         raise RuntimeError("Packaged engine did not start")
     responses = [json.loads(line) for line in result.stdout.splitlines()]

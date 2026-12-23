@@ -181,8 +181,8 @@ pub fn primary() -> &'static Game {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    const EN: &str = include_str!("../../../src/locales/en.json");
-    const ES: &str = include_str!("../../../src/locales/es.json");
+    const EN: &str = include_str!("../../../locales/en.json");
+    const ES: &str = include_str!("../../../locales/es.json");
     fn hostname(host: &str) -> bool {
         !host.is_empty()
             && host.len() <= 253

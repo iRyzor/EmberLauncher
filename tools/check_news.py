@@ -8,7 +8,7 @@ import tempfile
 import time
 
 root = Path(__file__).resolve().parents[1]
-binary = root / 'src-tauri/engine' / ('stove-engine.exe' if sys.platform == 'win32' else 'stove-engine')
+binary = root / 'engine/bin' / ('stove-engine.exe' if sys.platform == 'win32' else 'stove-engine')
 with tempfile.TemporaryDirectory(prefix='ember-news-check-') as folder:
     env = dict(os.environ)
     for kind in ('CONFIG', 'CACHE', 'DATA'):

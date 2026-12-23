@@ -82,7 +82,7 @@ pub fn stage(
         }
         progress(offset, total);
         let mut request = client
-            .get(package_url(game, item)?)
+            .get(crate::outbound(package_url(game, item)?))
             .header("Accept-Encoding", "identity");
         if offset > 0 {
             request = request.header("Range", format!("bytes={offset}-"));
@@ -190,21 +190,38 @@ pub fn stage(
     let _ = dir.remove_file("expanded.tmp");
     result
 }
+/// Staging folders of this game's interrupted downloads with the version each targets.
+fn interrupted<'a>(game: &'a Path, staging: &Path) -> impl Iterator<Item = (PathBuf, u64)> + 'a {
+    std::fs::read_dir(staging)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|folder| folder.file_name().to_string_lossy().starts_with("update-"))
+        .filter_map(move |folder| {
+            let v = fs::json(&folder.path().join("downloading.json")).ok()?;
+            (v["root"].as_str() == Some(game.to_string_lossy().as_ref()))
+                .then(|| Some((folder.path(), v["published_version"].as_u64()?)))?
+        })
+}
 pub fn pending(installation: Option<&Installation>, staging: &Path) -> Option<Value> {
     let game = installation?.game_dir();
-    for folder in std::fs::read_dir(staging).ok()?.flatten() {
-        if !folder.file_name().to_string_lossy().starts_with("update-") {
-            continue;
-        }
-        if let Ok(v) = fs::json(&folder.path().join("downloading.json")) {
-            if v["root"].as_str() == Some(game.to_string_lossy().as_ref())
-                && v["published_version"].as_u64().is_some()
-            {
-                return Some(json!({"published_version":v["published_version"]}));
-            }
+    let found = interrupted(&game, staging)
+        .next()
+        .map(|(_, version)| json!({ "published_version": version }));
+    found
+}
+/// Removes this game's interrupted downloads that target `version` or an older one. Best
+/// effort: a folder that is in use or cannot be removed stays.
+pub fn discard_pending(installation: &Installation, staging: &Path, version: u64) {
+    let game = installation.game_dir();
+    for (folder, _) in interrupted(&game, staging).filter(|(_, target)| *target <= version) {
+        // Refuses links; the lock is released first so the folder can be removed everywhere.
+        let unused =
+            fs::directory(&folder, false).is_ok_and(|dir| fs::Lock::at(&dir, ".lock").is_ok());
+        if unused {
+            let _ = std::fs::remove_dir_all(&folder);
         }
     }
-    None
 }
 pub fn prepare(
     i: &Installation,

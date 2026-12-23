@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory(prefix="ember-bootstrap-check-") as folder:
     temporary = Path(folder)
     prefix = temporary / "prefix"
     env = dict(os.environ, XDG_CONFIG_HOME=str(temporary/"config"), XDG_CACHE_HOME=str(temporary/"cache"), XDG_DATA_HOME=str(temporary/"data"))
-    process = subprocess.Popen([str(root/"src-tauri/engine/stove-engine"),"--root",str(prefix/"drive_c/Smilegate")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+    process = subprocess.Popen([str(root/"engine/bin/stove-engine"),"--root",str(prefix/"drive_c/Smilegate")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
     def request(action, payload=None):
         process.stdin.write(json.dumps({"action":action,"payload":payload})+"\n"); process.stdin.flush()
         return json.loads(process.stdout.readline())

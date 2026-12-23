@@ -6,12 +6,13 @@
 //! globally because jobs share the disk, the network and the Wine prefix; the job carries the
 //! id of the game it works on.
 use crate::{
+    activity::Activity,
     auth::{self, Client, Session},
     download, fs,
     games::Game,
     install::{self, Installation},
     launch::Launcher,
-    msg, msg_with,
+    msg, msg_with, preferences,
     processes::{self, Tracker},
     require,
     runtime::{self, Runner},
@@ -27,7 +28,20 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[path = "automation.rs"]
+mod automation;
+#[path = "open_folder.rs"]
+mod open_folder;
+#[path = "update_job.rs"]
+mod update_job;
 pub type Shared = Arc<Mutex<Engine>>;
+/// Job kinds that use, and may rotate, the shared account session.
+fn uses_session(kind: &str) -> bool {
+    matches!(
+        kind,
+        "restore_account" | "renew_session" | "check_updates" | "prepare" | "update"
+    )
+}
 /// Actions that act on one game and therefore require `payload.game_id`.
 const GAME_ACTIONS: &[&str] = &[
     "launch",
@@ -42,6 +56,8 @@ const GAME_ACTIONS: &[&str] = &[
     "uninstall",
     "prepare_dependencies",
     "settings",
+    "update",
+    "open_folder",
 ];
 /// Everything that belongs to a single installable game.
 pub struct GameState {
@@ -55,6 +71,8 @@ pub struct GameState {
     /// The running or last close request. It does not use the global job slot so a game
     /// can always be closed, even while another game is downloading.
     pub stop: Value,
+    /// When the running game process was first seen, for play time.
+    pub playing: Option<Instant>,
 }
 impl GameState {
     fn new(game: &'static Game, root: &Path) -> Self {
@@ -70,10 +88,19 @@ impl GameState {
             launcher: None,
             tracker: None,
             stop: Value::Null,
+            playing: None,
         }
     }
     fn stopping(&self) -> bool {
         self.stop["running"] == true
+    }
+    /// A known version with its executable in place.
+    fn installed(&self) -> bool {
+        self.local["distribution_version"].as_u64().is_some()
+            && self
+                .installation
+                .as_ref()
+                .is_some_and(|i| i.executable().is_ok_and(|p| p.is_file()))
     }
     /// Whether the game is starting, running or being closed.
     fn active(&mut self) -> Result<bool> {
@@ -116,6 +143,11 @@ pub struct Engine {
     cancel: Arc<AtomicBool>,
     last_poll: Option<Instant>,
     pub closed: bool,
+    pub activity: Activity,
+    automation: automation::Automation,
+    /// Tests stop a launch after its account checks instead of starting anything.
+    #[cfg(test)]
+    pub test_launch: bool,
 }
 fn pending_path() -> PathBuf {
     install::config().join("pending-update.json")
@@ -181,6 +213,10 @@ impl Engine {
             cancel: Arc::new(AtomicBool::new(false)),
             last_poll: None,
             closed: false,
+            activity: Activity::load(install::data().join("activity.json")),
+            automation: Default::default(),
+            #[cfg(test)]
+            test_launch: false,
         };
         let pointers = pending_pointers();
         for (id, game) in engine.games.iter_mut() {
@@ -256,16 +292,17 @@ impl Engine {
         }
         Ok(())
     }
+    fn end_playtime(&mut self, id: &str) {
+        if let Some(since) = self.games.get_mut(id).and_then(|g| g.playing.take()) {
+            self.activity.finish(id, since.elapsed().as_secs());
+        }
+    }
     fn busy(&self) -> bool {
         self.job["running"] == true
     }
     /// Whether the running job uses (and may rotate) the shared account session.
     fn job_uses_session(&self) -> bool {
-        self.busy()
-            && matches!(
-                self.job["kind"].as_str(),
-                Some("restore_account" | "renew_session" | "check_updates" | "prepare")
-            )
+        self.busy() && self.job["kind"].as_str().is_some_and(uses_session)
     }
     /// A launch is blocked by a job on the same game, by one without a game (account and
     /// prefix jobs) and by any job using the session (a launch refreshes it too).
@@ -356,6 +393,8 @@ impl Engine {
         let mut launch: Option<(String, Value)> = None;
         let mut games = Map::new();
         let settings = install::settings();
+        let signing_in =
+            self.image.is_some() || matches!(self.phase.as_str(), "qr_pending" | "qr_expired");
         for (id, g) in self.games.iter_mut() {
             let mut running = false;
             let mut finished = false;
@@ -366,6 +405,7 @@ impl Engine {
                     running = true;
                 }
             }
+            observe_playtime(&mut self.activity, id, g);
             // Before a finished launcher is dropped, so a confirmation is not lost.
             if g.launcher.as_ref().is_some_and(Launcher::sdk_confirmed)
                 && g.local["sdk"].is_object()
@@ -388,7 +428,9 @@ impl Engine {
                 )
             }) && !running;
             if let Some(l) = snapshot.as_ref().filter(|l| l["phase"] != "idle") {
-                if launch.is_none() {
+                // A finished or failed launch must not hide the sign-in code.
+                let over = matches!(l["phase"].as_str(), Some("launch_closed" | "launch_error"));
+                if launch.is_none() && !(signing_in && over) {
                     launch = Some((text(l, "phase"), l["detail"].clone()));
                 }
             }
@@ -404,6 +446,12 @@ impl Engine {
             let game_installed = i.is_some_and(|i| i.executable().is_ok_and(|p| p.is_file()));
             let runner_override = install::game_override(&settings, id, "runner");
             let env_override = install::game_override(&settings, id, "env");
+            let resumable = download::pending(i, &self.staging);
+            let version = g.local["distribution_version"].as_u64();
+            let resumable_repair = resumable
+                .as_ref()
+                .is_some_and(|r| version.is_some() && r["published_version"].as_u64() == version);
+            let repairable = version.is_some() && i.is_some_and(|i| i.game_dir().is_dir());
             games.insert(
                 id.to_string(),
                 json!({
@@ -411,7 +459,9 @@ impl Engine {
                     "sdk":g.local["sdk"],
                     "updates":g.updates,
                     "prepared":g.prepared.is_some(),
-                    "resumable_download":download::pending(i,&self.staging),
+                    "resumable_download":resumable,
+                    "resumable_repair":resumable_repair,
+                    "repairable":repairable,
                     "prepared_summary":review,
                     "recovery_needed":updates::recovery(i),
                     "game_directory":i.map(Installation::game_dir),
@@ -425,10 +475,12 @@ impl Engine {
                     "env":env_override.clone().unwrap_or_else(||settings["env"].as_str().unwrap_or("").to_string()),
                     "runner_override":runner_override,
                     "env_override":env_override,
+                    "auto_update":install::auto_update(&settings, id),
+                    "playtime":self.activity.playtime(id, g.playing.map(|t| t.elapsed().as_secs())),
                 }),
             );
         }
-        if closed {
+        if closed && !signing_in {
             self.phase = if self.session.is_some() {
                 "ready"
             } else {
@@ -446,7 +498,7 @@ impl Engine {
         };
         let region = crate::region::Region::load();
         let prefix = self.any_installation().map(|i| i.prefix.clone());
-        json!({"remember_session":self.remember_session,"account_warning":self.account_warning,"country":region.country,"system_language":region.language,"phase":phase,"detail":detail,"image":self.image,"connected":self.session.is_some(),"reauth_required":self.reauth,"job":self.job,"root":self.root,"suggested_prefix":suggested,"platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},"native_game":cfg!(windows),"runtime_prefix":prefix,"runner":self.runner,"runners":if cfg!(windows){vec![]}else{runtime::runners_cached().into_iter().map(|(n,p,k)|json!({"name":n,"path":p,"kind":k})).collect()},"env":settings["env"].as_str().unwrap_or(""),"games":games})
+        json!({"preferences":preferences::read(&settings),"activity":self.activity.recent(),"remember_session":self.remember_session,"account_warning":self.account_warning,"country":region.country,"system_language":region.language,"phase":phase,"detail":detail,"image":self.image,"connected":self.session.is_some(),"reauth_required":self.reauth,"job":self.job,"root":self.root,"suggested_prefix":suggested,"platform":if cfg!(windows){"win32"}else if cfg!(target_os="macos"){"darwin"}else{"linux"},"native_game":cfg!(windows),"runtime_prefix":prefix,"runner":self.runner,"runners":if cfg!(windows){vec![]}else{runtime::runners_cached().into_iter().map(|(n,p,k)|json!({"name":n,"path":p,"kind":k})).collect()},"env":settings["env"].as_str().unwrap_or(""),"games":games})
     }
     /// Points every game at a new root. The STOVE account is platform wide, so the session
     /// is kept; only the protocol client (which belongs to the root's profile) is rebuilt.
@@ -534,6 +586,13 @@ impl Engine {
         if action == "news" {
             return crate::news::request(payload);
         }
+        if action == "news_images" {
+            return crate::news_images::request(payload);
+        }
+        if action == "news_read" {
+            return crate::news_read::request(payload);
+        }
+        let refused = Self::preempt_automatic(shared, action, payload);
         let mut e = match shared.lock() {
             Ok(e) => e,
             Err(_) => return json!({"error":msg("errors.engine.unavailable")}),
@@ -545,7 +604,10 @@ impl Engine {
         if action == "state" {
             return e.snapshot();
         }
-        let result = e.action(shared, action, payload);
+        let result = match refused {
+            Some(error) => Err(error),
+            None => e.action(shared, action, payload),
+        };
         match result {
             Ok(()) => e.snapshot(),
             Err(error) => {
@@ -564,6 +626,8 @@ impl Engine {
             return self.game_action(shared, action, id, payload);
         }
         match action {
+            // Allowed while busy: nothing running depends on them.
+            "preferences" => preferences::save(payload)?,
             "account_settings" => {
                 require(
                     !self.busy() && !self.any_active()?,
@@ -618,6 +682,7 @@ impl Engine {
                         .poll()?;
                     if status == 2 {
                         self.session = session;
+                        self.automation.connected(&self.games);
                         self.image = None;
                         self.reauth = false;
                         self.persist_session();
@@ -629,6 +694,8 @@ impl Engine {
                         self.detail = msg("state.qrExpired");
                     }
                 }
+                // Background work never turns a poll into an error.
+                let _ = self.automate(shared);
             }
             "logout" => {
                 require(
@@ -688,12 +755,17 @@ impl Engine {
     }
     /// Shared checks before pointing the engine at another root.
     fn check_root_change(&mut self, root: &str, runner: &str, payload: &Value) -> Result<()> {
+        require(!self.busy(), "errors.install.closeGameBeforeChangeInstall")?;
+        self.check_root_request(root, runner, payload)
+    }
+    /// The part of `check_root_change` that does not depend on the job slot.
+    fn check_root_request(&mut self, root: &str, runner: &str, payload: &Value) -> Result<()> {
         require(
             !root.is_empty() && !runner.is_empty(),
             "errors.install.specifyFolderAndWine",
         )?;
         require(
-            !self.busy() && !self.any_active()?,
+            !self.any_active()?,
             "errors.install.closeGameBeforeChangeInstall",
         )?;
         require(
@@ -713,46 +785,16 @@ impl Engine {
         payload: &Value,
     ) -> Result<()> {
         match action {
-            "launch" => {
-                self.game_mut(id)?.game.require_accepted(payload)?;
-                require(self.session.is_some(), "auth.connectToPlay")?;
-                require(!self.launch_blocked(id), "errors.engine.waitForOperation")?;
-                require(
-                    !self.game_mut(id)?.active()?,
-                    "errors.launch.alreadyRunning",
-                )?;
-                let i = self
-                    .game_mut(id)?
-                    .installation
-                    .clone()
-                    .ok_or_else(|| Error::new("errors.install.select"))?;
-                processes::idle(&i)?;
-                self.game_mut(id)?.launcher.take();
-                let runner = self.runner_for(id);
-                runtime::require_runtime(&i, &runner, &self.helper)?;
-                self.ready_client()?;
-                let result = self
-                    .client
-                    .as_ref()
-                    .unwrap()
-                    .authenticated(&mut self.session, |c, s| c.game(s, i.game));
-                if !result.as_ref().is_err_and(|error| error.expired) {
-                    self.persist_session();
-                }
-                let tokens = result?;
-                let gds = self.client.as_ref().unwrap().region.gds()?;
-                let tracker = Tracker::new(i.clone())?;
-                self.game_mut(id)?.tracker = Some(tracker);
-                let launcher = Launcher::start(i, runner, self.helper.clone(), tokens, gds)?;
-                self.game_mut(id)?.launcher = Some(launcher);
-            }
+            "launch" => self.launch_game(id, payload)?,
             "stop_game" | "force_stop_game" => {
                 self.start_stop(shared, id, action == "force_stop_game")?
             }
             "cancel_download" => {
                 require(
                     self.busy()
-                        && self.job["kind"] == "prepare"
+                        && (self.job["kind"] == "prepare"
+                            || self.job["kind"] == "update"
+                                && matches!(self.job["step"].as_str(), Some("check" | "download")))
                         && self.job["game_id"].as_str() == Some(id),
                     "errors.updates.noDownloadInProgress",
                 )?;
@@ -762,14 +804,22 @@ impl Engine {
             "settings" => {
                 let overrides = payload.get("overrides").filter(|v| v.is_object());
                 if let Some(overrides) = overrides {
+                    // The download preference touches nothing a job or a game is using.
+                    let only_automatic = overrides
+                        .as_object()
+                        .is_some_and(|o| o.keys().all(|k| k == "auto_update"));
                     require(
-                        !self.busy() && !self.game_mut(id)?.active()?,
+                        only_automatic || !self.busy() && !self.game_mut(id)?.active()?,
                         "errors.engine.waitForOperation",
                     )?;
                     if let Some(env) = overrides["env"].as_str() {
                         install::parse_env(env)?;
                     }
+                    let before = install::auto_update(&install::settings(), id);
                     install::save_game_overrides(id, overrides)?;
+                    if !before && install::auto_update(&install::settings(), id) {
+                        self.automation.check_soon(id);
+                    }
                 }
                 if overrides.is_none() || payload.get("root").is_some() {
                     let root = text(payload, "root");
@@ -789,8 +839,53 @@ impl Engine {
                     }
                 }
             }
+            "open_folder" => open_folder::open(self.games[id].installation.as_ref())?,
             _ => self.start_job(shared, action, Some(self.games[id].game), payload)?,
         }
+        Ok(())
+    }
+    /// The `launch` action, also used to start a game after `update`.
+    fn launch_game(&mut self, id: &'static str, payload: &Value) -> Result<()> {
+        self.game_mut(id)?.game.require_accepted(payload)?;
+        require(self.session.is_some(), "auth.connectToPlay")?;
+        require(!self.launch_blocked(id), "errors.engine.waitForOperation")?;
+        require(
+            !self.game_mut(id)?.active()?,
+            "errors.launch.alreadyRunning",
+        )?;
+        let i = self
+            .game_mut(id)?
+            .installation
+            .clone()
+            .ok_or_else(|| Error::new("errors.install.select"))?;
+        processes::idle(&i)?;
+        // A previous session ends before its tracker is replaced.
+        if let Some(g) = self.games.get_mut(id) {
+            observe_playtime(&mut self.activity, id, g);
+        }
+        self.game_mut(id)?.launcher.take();
+        #[cfg(test)]
+        if self.test_launch {
+            self.game_mut(id)?.launcher = Some(Launcher::testing());
+            return Ok(());
+        }
+        let runner = self.runner_for(id);
+        runtime::require_runtime(&i, &runner, &self.helper)?;
+        self.ready_client()?;
+        let result = self
+            .client
+            .as_ref()
+            .unwrap()
+            .authenticated(&mut self.session, |c, s| c.game(s, i.game));
+        if !result.as_ref().is_err_and(|error| error.expired) {
+            self.persist_session();
+        }
+        let tokens = result?;
+        let gds = self.client.as_ref().unwrap().region.gds()?;
+        let tracker = Tracker::new(i.clone())?;
+        self.game_mut(id)?.tracker = Some(tracker);
+        let launcher = Launcher::start(i, runner, self.helper.clone(), tokens, gds)?;
+        self.game_mut(id)?.launcher = Some(launcher);
         Ok(())
     }
     /// Closes a game on its own thread; it never uses the global job slot.
@@ -822,6 +917,9 @@ impl Engine {
             .unwrap_or_else(|_| Err(Error::new("errors.engine.operationFailedCheckRecovery")));
             if let Ok(mut e) = shared.lock() {
                 let closed = outcome.as_ref().is_ok_and(|v| v["closed"] == true);
+                if closed {
+                    e.end_playtime(id);
+                }
                 let shutting_down = e.closed;
                 let session = e.session.is_some();
                 if let Some(g) = e.games.get_mut(id) {
@@ -867,13 +965,16 @@ impl Engine {
                 "errors.engine.operationUnavailable",
             )?;
         }
-        if matches!(action, "renew_session" | "check_updates" | "prepare") {
+        if uses_session(action) && action != "restore_account" {
             require(self.session.is_some(), "auth.connectToContinue")?;
             self.ready_client()?;
         }
-        if let Some(id) =
-            id.filter(|_| matches!(action, "apply_update" | "recover_update" | "uninstall"))
-        {
+        if let Some(id) = id.filter(|_| {
+            matches!(
+                action,
+                "apply_update" | "recover_update" | "uninstall" | "update"
+            )
+        }) {
             require(
                 !self.game_mut(id)?.active()?,
                 "errors.processes.closeGameBeforeModify",
@@ -927,6 +1028,9 @@ impl Engine {
             g.launcher.take();
             self.image = None;
         }
+        if action == "update" {
+            self.check_update_request(id.unwrap_or(""), payload)?;
+        }
         if action == "prepare" {
             let id = id.unwrap_or("");
             // A fresh installation (nothing installed yet) needs the same acceptance.
@@ -970,8 +1074,14 @@ impl Engine {
             new_runner: None,
             new_updates: None,
             new_prepared: None,
+            changes: 0,
         };
-        self.job = json!({"kind":action,"game_id":id,"running":true,"error":null,"result":null});
+        self.job = json!({"kind":action,"game_id":id,"running":true,"error":null,"result":null,"automatic":false});
+        if action == "update" {
+            self.job["step"] = json!("check");
+            self.job["launch"] = json!(payload["launch"] == true);
+            self.job["repair"] = json!(payload["repair"] == true);
+        }
         let action = action.to_owned();
         let payload = payload.clone();
         let shared = shared.clone();
@@ -982,10 +1092,10 @@ impl Engine {
             }))
             .unwrap_or_else(|_| Err(Error::new("errors.engine.operationFailedCheckRecovery")));
             if let Ok(mut e) = shared.lock() {
-                let uses_session = matches!(
-                    action.as_str(),
-                    "restore_account" | "renew_session" | "check_updates" | "prepare"
-                );
+                let uses_session = uses_session(&action);
+                if let (Some(id), Ok(result)) = (worker.game_id, &outcome) {
+                    e.record_job(id, &action, &worker, result);
+                }
                 // Whether the session is still the one this job started with.
                 let session_unchanged = !uses_session
                     || e.session.is_none()
@@ -1018,6 +1128,8 @@ impl Engine {
                         e.phase = "ready".into();
                         e.detail = msg("state.accountConnected");
                         e.reauth = false;
+                        let e = &mut *e;
+                        e.automation.connected(&e.games);
                     }
                 }
                 if let Some(id) = worker.game_id {
@@ -1038,30 +1150,32 @@ impl Engine {
                     }
                 }
                 if let Some(i) = worker.new_installation.take() {
-                    match e.any_active() {
-                        Ok(false) => {}
-                        other => {
-                            let error = other.err().unwrap_or_else(|| {
-                                Error::new("errors.install.closeGameBeforeChangeInstall")
-                            });
-                            e.job = json!({"kind":action,"game_id":worker.game_id,"running":false,"error":error.message(),"result":null});
-                            return;
-                        }
-                    }
-                    let runner = worker.new_runner.take().unwrap_or_else(|| e.runner.clone());
-                    if let Err(error) = e.select_root(&i.root, runner) {
-                        e.job = json!({"kind":action,"game_id":worker.game_id,"running":false,"error":error.message(),"result":null});
+                    let refused = match e.any_active() {
+                        Ok(false) => None,
+                        other => Some(other.err().unwrap_or_else(|| {
+                            Error::new("errors.install.closeGameBeforeChangeInstall")
+                        })),
+                    };
+                    // Selecting the root empties the slot; the finished job stays.
+                    let finished = e.job.clone();
+                    let failed = refused.or_else(|| {
+                        let runner = worker.new_runner.take().unwrap_or_else(|| e.runner.clone());
+                        e.select_root(&i.root, runner).err()
+                    });
+                    e.job = finished;
+                    if let Some(error) = failed {
+                        e.job["running"] = json!(false);
+                        e.job["error"] = error.message();
+                        e.job_finished(false);
                         return;
                     }
                 }
-                if let (Some(id), true) = (
-                    worker.game_id,
-                    outcome.is_ok()
-                        && matches!(
-                            action.as_str(),
-                            "apply_update" | "recover_update" | "uninstall"
-                        ),
-                ) {
+                let changed = match (&outcome, action.as_str()) {
+                    (Ok(_), "apply_update" | "recover_update" | "uninstall") => true,
+                    (Ok(result), "update") => update_job::changed(result),
+                    _ => false,
+                };
+                if let (Some(id), true) = (worker.game_id, changed) {
                     if let Some(g) = e.games.get_mut(id) {
                         g.local = updates::installed(g.game, g.installation.as_ref())
                             .unwrap_or(json!({"distribution_version":null}));
@@ -1084,8 +1198,18 @@ impl Engine {
                     }
                 }
                 e.job["running"] = json!(false);
+                let cancelled = outcome.as_ref().is_err_and(|error| error.cancelled);
                 match outcome {
-                    Ok(result) => e.job["result"] = result,
+                    Ok(result) => {
+                        let launch = action == "update"
+                            && payload["launch"] == true
+                            && result["cancelled"] != true;
+                        e.job["result"] = result;
+                        // The slot is released: the usual launch checks apply.
+                        if let (Some(id), true) = (worker.game_id, launch) {
+                            e.launch_after_update(id, &payload);
+                        }
+                    }
                     Err(error) if error.cancelled => e.job["result"] = json!({"cancelled":true}),
                     Err(error) => {
                         if error.expired && session_unchanged {
@@ -1094,21 +1218,21 @@ impl Engine {
                         e.job["error"] = error.message();
                     }
                 }
+                e.job_finished(cancelled);
             }
         });
         Ok(())
     }
     pub fn authentication_pending(&self) -> bool {
-        self.remember_session
-            && self.busy()
-            && matches!(
-                self.job["kind"].as_str(),
-                Some("restore_account" | "renew_session" | "check_updates" | "prepare")
-            )
+        self.remember_session && self.job_uses_session()
     }
     pub fn close(&mut self) {
         self.closed = true;
         self.cancel.store(true, Ordering::Relaxed);
+        let ids: Vec<_> = self.games.keys().copied().collect();
+        for id in ids {
+            self.end_playtime(id);
+        }
         for game in self.games.values_mut() {
             game.launcher.take();
         }
@@ -1136,6 +1260,8 @@ struct Worker {
     new_runner: Option<String>,
     new_updates: Option<Value>,
     new_prepared: Option<PathBuf>,
+    /// File changes of the plan a manual apply used, for the activity history.
+    changes: u64,
 }
 impl Worker {
     fn run(&mut self, shared: &Shared, action: &str, payload: &Value) -> Result<Value> {
@@ -1180,73 +1306,33 @@ impl Worker {
             );
             return Ok(json!({"session_renewed":true}));
         }
-        let i = self
-            .installation
-            .as_ref()
-            .ok_or_else(|| Error::new("errors.install.selectInSettingsShort"))?;
+        if action == "update" {
+            return self.update(shared, payload);
+        }
+        let i = &self.installation()?.clone();
         match action {
             "check_updates" | "prepare" => {
-                let installed = self.local["distribution_version"].as_u64().unwrap_or(0);
-                let raw = self
-                    .client
-                    .as_ref()
-                    .ok_or_else(Error::expired)?
-                    .authenticated(&mut self.session, |c, s| c.published(s, i.game, installed))?;
-                let published = updates::published(i.game, &raw, installed)?;
-                let mut public = published.clone();
-                public.as_object_mut().unwrap().remove("project_url");
-                self.new_updates = Some(public.clone());
+                let published = self.published()?;
                 if action == "prepare" {
-                    let mut sample = (Instant::now(), 0u64, 0f64, String::new());
-                    let result = download::prepare(
-                        i,
-                        &published,
-                        &self.staging,
-                        &self.cancel,
-                        |mut value| {
-                            let key = format!("{}:{}", value["phase"], value["package_index"]);
-                            let received = value["downloaded_bytes"].as_u64().unwrap_or(0);
-                            if key != sample.3 || received < sample.1 {
-                                sample = (Instant::now(), received, 0.0, key);
-                            } else if sample.0.elapsed().as_secs_f64() >= 0.25 {
-                                sample.2 =
-                                    (received - sample.1) as f64 / sample.0.elapsed().as_secs_f64();
-                                sample.0 = Instant::now();
-                                sample.1 = received;
-                            }
-                            let speed = if value["phase"] == "download" {
-                                sample.2
-                            } else {
-                                0.0
-                            };
-                            value["bytes_per_second"] = json!(speed);
-                            value["eta_seconds"] = if speed > 0.0 {
-                                json!(
-                                    value["total_bytes"]
-                                        .as_u64()
-                                        .unwrap_or(0)
-                                        .saturating_sub(received)
-                                        as f64
-                                        / speed
-                                )
-                            } else {
-                                Value::Null
-                            };
-                            progress(shared, value);
-                        },
-                    )?;
+                    let result = self.download(shared, &published)?;
                     self.new_prepared = Some(PathBuf::from(text(&result, "prepared_directory")));
                     Ok(result)
                 } else {
-                    Ok(public)
+                    Ok(self.new_updates.clone().unwrap_or(Value::Null))
                 }
             }
-            "apply_update" => updates::apply(
-                i,
-                self.prepared
+            "apply_update" => {
+                let folder = self
+                    .prepared
                     .as_deref()
-                    .ok_or_else(|| Error::new("errors.updates.prepareFirst"))?,
-            ),
+                    .ok_or_else(|| Error::new("errors.updates.prepareFirst"))?;
+                self.changes = update_job::file_changes(folder);
+                let result = updates::apply(i, folder)?;
+                if let Some(version) = result["version"].as_u64() {
+                    download::discard_pending(i, &self.staging, version);
+                }
+                Ok(result)
+            }
             "recover_update" => updates::recover(i),
             "verify" => {
                 let version = self.local["distribution_version"]
@@ -1265,6 +1351,85 @@ impl Worker {
             "uninstall" => uninstall(i, &text(payload, "path")),
             _ => Err(Error::new("errors.engine.operationUnavailable")),
         }
+    }
+}
+impl Worker {
+    fn installation(&self) -> Result<&Installation> {
+        self.installation
+            .as_ref()
+            .ok_or_else(|| Error::new("errors.install.selectInSettingsShort"))
+    }
+    /// Asks STOVE for the published version and remembers its public part.
+    fn published(&mut self) -> Result<Value> {
+        let i = self
+            .installation
+            .as_ref()
+            .ok_or_else(|| Error::new("errors.install.selectInSettingsShort"))?;
+        let installed = self.local["distribution_version"].as_u64().unwrap_or(0);
+        let raw = self
+            .client
+            .as_ref()
+            .ok_or_else(Error::expired)?
+            .authenticated(&mut self.session, |c, s| c.published(s, i.game, installed))?;
+        let published = updates::published(i.game, &raw, installed)?;
+        let mut public = published.clone();
+        public.as_object_mut().unwrap().remove("project_url");
+        self.new_updates = Some(public);
+        Ok(published)
+    }
+    /// Downloads and verifies what `published` needs, reporting progress in the job.
+    fn download(&self, shared: &Shared, published: &Value) -> Result<Value> {
+        let mut sample = (Instant::now(), 0u64, 0f64, String::new());
+        download::prepare(
+            self.installation()?,
+            published,
+            &self.staging,
+            &self.cancel,
+            |mut value| {
+                let key = format!("{}:{}", value["phase"], value["package_index"]);
+                let received = value["downloaded_bytes"].as_u64().unwrap_or(0);
+                if key != sample.3 || received < sample.1 {
+                    sample = (Instant::now(), received, 0.0, key);
+                } else if sample.0.elapsed().as_secs_f64() >= 0.25 {
+                    sample.2 = (received - sample.1) as f64 / sample.0.elapsed().as_secs_f64();
+                    sample.0 = Instant::now();
+                    sample.1 = received;
+                }
+                let speed = if value["phase"] == "download" {
+                    sample.2
+                } else {
+                    0.0
+                };
+                value["bytes_per_second"] = json!(speed);
+                value["eta_seconds"] = if speed > 0.0 {
+                    json!(
+                        value["total_bytes"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .saturating_sub(received) as f64
+                            / speed
+                    )
+                } else {
+                    Value::Null
+                };
+                progress(shared, value);
+            },
+        )
+    }
+}
+/// Starts and ends play time from what the game's tracker currently reports.
+fn observe_playtime(activity: &mut Activity, id: &str, g: &mut GameState) {
+    let alive = g.tracker.as_ref().is_some_and(|t| t.seen && !t.finished);
+    // While closing, the tracker lives on the closing thread.
+    let ended = g.tracker.as_ref().map_or(!g.stopping(), |t| t.finished);
+    match g.playing {
+        None if alive => g.playing = Some(Instant::now()),
+        Some(since) if ended => {
+            g.playing = None;
+            activity.finish(id, since.elapsed().as_secs());
+        }
+        Some(since) => activity.checkpoint(id, since.elapsed().as_secs()),
+        None => {}
     }
 }
 fn progress(shared: &Shared, value: Value) {

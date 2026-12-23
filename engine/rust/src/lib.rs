@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod auth;
 pub mod dev;
 pub mod download;
@@ -8,6 +9,9 @@ pub mod install;
 pub mod launch;
 pub mod manifest;
 pub mod news;
+pub mod news_images;
+pub mod news_read;
+pub mod preferences;
 pub mod processes;
 pub mod region;
 pub mod remember;
@@ -110,6 +114,21 @@ pub fn now() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64()
+}
+/// Tests point content downloads at a local server; address validation happens before this.
+#[cfg(test)]
+pub(crate) static TEST_SERVER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(crate) fn outbound(url: String) -> String {
+    #[cfg(test)]
+    if let Some(server) = TEST_SERVER.lock().unwrap().as_ref() {
+        if let Some((_, path)) = url
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split_once('/'))
+        {
+            return format!("{server}/{path}");
+        }
+    }
+    url
 }
 pub fn text(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or("").into()
