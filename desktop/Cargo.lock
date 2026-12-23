@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "ember-launcher"
-version = "0.10.5"
+version = "0.11.0"
 dependencies = [
  "ammonia",
  "base64 0.22.1",

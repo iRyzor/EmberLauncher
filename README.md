@@ -8,7 +8,7 @@
 
 ![Chaos Zero Nightmare in Ember](docs/screenshots/game.png)
 
-<sub>Screenshots show the current development interface with sample play data. Release 0.10.5 and earlier look different.</sub>
+<sub>Screenshots show the current development interface with sample play data.</sub>
 
 ## What you can do
 
