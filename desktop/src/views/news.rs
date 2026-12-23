@@ -72,6 +72,56 @@ pub struct NewsStore {
     images_inflight: bool,
 }
 
+/// The featured item and the columns of rows beside it.
+#[derive(Debug, PartialEq)]
+struct Grid {
+    columns: usize,
+    rows: usize,
+    side: f32,
+    feature: f32,
+    height: f32,
+}
+
+impl Grid {
+    const GAP: f32 = 16.;
+    const ROW: f32 = 82.;
+    const ROW_GAP: f32 = 9.;
+
+    fn new(inner: f32, viewport: f32, items: usize) -> Self {
+        let rows = match () {
+            _ if inner < 1200. || viewport < 950. => 3,
+            _ if inner < 1400. || viewport < 1040. => 4,
+            _ => 5,
+        };
+        let room = match inner {
+            w if w >= 1960. => 3,
+            w if w >= 1400. => 2,
+            _ => 1,
+        };
+        let columns = items.saturating_sub(1).div_ceil(rows).min(room);
+        let side = if room == 1 {
+            (inner * 0.45).min(400.)
+        } else {
+            (inner * 0.25).min(400.)
+        };
+        let gaps = Self::GAP * columns as f32;
+        // With few items the rows take the space the banner would stretch into.
+        let feature = (inner - side * columns as f32 - gaps).min(1200.);
+        let side = ((inner - feature - gaps) / columns.max(1) as f32).max(side);
+        Self {
+            columns,
+            rows,
+            side,
+            feature,
+            height: rows as f32 * (Self::ROW + Self::ROW_GAP) - Self::ROW_GAP,
+        }
+    }
+
+    fn top(&self) -> usize {
+        1 + self.columns * self.rows
+    }
+}
+
 fn parse<T: serde::de::DeserializeOwned>(reply: Reply) -> Option<T> {
     reply.ok().and_then(|v| serde_json::from_value(v).ok())
 }
@@ -316,12 +366,9 @@ impl Ember {
                 .get(Source::File(path), size, 30, cx, |this| &mut this.bitmaps)
         });
         match image {
-            Some(image) => img(image)
-                .size_full()
-                .rounded_tl(px(13.))
-                .rounded_tr(px(13.))
-                .object_fit(ObjectFit::Fill)
-                .into_any_element(),
+            Some(image) => {
+                fill_box(image, |i| i.rounded_tl(px(13.)).rounded_tr(px(13.))).into_any_element()
+            }
             None => self.thumbnail(None, size, 13., cx),
         }
     }
@@ -376,7 +423,12 @@ impl Ember {
             }))
     }
 
-    pub fn news_section(&mut self, game: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub fn news_section(
+        &mut self,
+        game: &str,
+        (width, height): (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let lang = self.lang;
         let Some(info) = catalog::get(game).filter(|g| g.news_page.is_some()) else {
             return div().into_any_element();
@@ -479,29 +531,41 @@ impl Ember {
         }
 
         let inner = width - 48.;
-        let side = (inner * 0.45).min(400.);
-        let feature_width = if list.len() > 1 {
-            inner - side - 16.
-        } else {
-            inner
-        };
+        let grid = Grid::new(inner, height, list.len());
+        let (side, feature_width, image_height) = (grid.side, grid.feature, grid.height - 96.);
         let top = list.first().cloned().map(|first| {
-            let image = self.banner(first.image.as_deref(), (feature_width - 2., 168.), cx);
-            let rows: Vec<_> = list
-                .iter()
-                .skip(1)
-                .take(3)
-                .map(|item| self.news_row(game, item, cx))
+            let image = self.banner(
+                first.image.as_deref(),
+                (feature_width - 2., image_height),
+                cx,
+            );
+            let mut rows = list.iter().skip(1);
+            let columns: Vec<_> = (0..grid.columns)
+                .map(|_| {
+                    let rows: Vec<_> = rows
+                        .by_ref()
+                        .take(grid.rows)
+                        .map(|item| self.news_row(game, item, cx))
+                        .collect();
+                    div()
+                        .w(px(side))
+                        .flex_none()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(Grid::ROW_GAP))
+                        .children(rows)
+                })
                 .collect();
             let (id, game) = (first.id, game.to_string());
             div()
-                .h(px(264.))
+                .h(px(grid.height))
                 .flex()
                 .gap(px(16.))
                 .child(
                     press("feature", first.title.clone())
-                        .flex_1()
-                        .min_w_0()
+                        .w(px(feature_width))
+                        .flex_none()
                         .h_full()
                         .rounded(px(14.))
                         .overflow_hidden()
@@ -511,7 +575,7 @@ impl Ember {
                         .bg(rgb(CARD))
                         .flex()
                         .flex_col()
-                        .child(div().h(px(168.)).w_full().flex_none().child(image))
+                        .child(div().h(px(image_height)).w_full().flex_none().child(image))
                         .child(
                             div()
                                 .flex_1()
@@ -546,24 +610,17 @@ impl Ember {
                             this.open(Overlay::Reader(game.clone(), id), window, cx)
                         })),
                 )
-                .when(!rows.is_empty(), |s| {
-                    s.child(
-                        div()
-                            .w(px(side))
-                            .flex_none()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(9.))
-                            .children(rows),
-                    )
-                })
+                .children(columns)
         });
+        // `shown` counts from the four items of the smallest layout.
+        let extra = self.shown.saturating_sub(4);
+        let across = if inner >= 1400. { 3. } else { 2. };
+        let more_width = ((inner - 12. * (across - 1.)) / across).floor();
         let more: Vec<_> = list
             .iter()
-            .skip(4)
-            .take(self.shown.saturating_sub(4))
-            .map(|item| self.news_row(game, item, cx).w(px((inner - 12.) / 2.)))
+            .skip(grid.top())
+            .take(extra)
+            .map(|item| self.news_row(game, item, cx).w(px(more_width)))
             .collect();
         div()
             .mt(px(6.))
@@ -575,7 +632,7 @@ impl Ember {
             .when(!more.is_empty(), |s| {
                 s.child(div().flex().flex_wrap().gap(px(12.)).children(more))
             })
-            .when(list.len() > self.shown.max(4), |s| {
+            .when(list.len() > grid.top() + extra, |s| {
                 s.child(
                     div().flex().justify_center().child(
                         button(
@@ -604,7 +661,9 @@ impl Ember {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let lang = self.lang;
-        let width = f32::from(window.viewport_size().width - px(100.)).min(680.);
+        let viewport = f32::from(window.viewport_size().width);
+        let width = (viewport * 0.4).clamp(680., 960.).min(viewport - 100.);
+        let banner_height = (width * 0.32).max(200.);
         let ids: Vec<u64> = self
             .items(game)
             .iter()
@@ -634,7 +693,7 @@ impl Ember {
         let banner = item
             .image
             .clone()
-            .map(|url| self.thumbnail(Some(&url), (width, 200.), 0., cx));
+            .map(|url| self.thumbnail(Some(&url), (width, banner_height), 0., cx));
         let step = |name: &'static str,
                     icon: &str,
                     label: String,
@@ -743,13 +802,11 @@ impl Ember {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .children(banner.map(|b| div().h(px(200.)).w_full().child(b)))
+                    .children(banner.map(|b| div().h(px(banner_height)).w_full().child(b)))
                     .child(
-                        div()
+                        page(824.)
                             .px(px(32.))
                             .py(px(24.))
-                            .flex()
-                            .flex_col()
                             .gap(px(6.))
                             .child(txt(self.meta(&item), 13., LEAF))
                             .child(disp(item.title.clone(), 25., FontWeight::BOLD))
@@ -762,5 +819,32 @@ impl Ember {
                     ),
             );
         self.sheet(width, body, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Grid;
+
+    #[test]
+    fn news_grid_fits_every_window_size() {
+        for width in (708..3000).step_by(13) {
+            for viewport in [680., 820., 1000., 1080., 1440., 2160.] {
+                for items in 1..40 {
+                    let inner = width as f32;
+                    let grid = Grid::new(inner, viewport, items);
+                    let used = grid.feature + (grid.side + Grid::GAP) * grid.columns as f32;
+                    let full = (used - inner).abs() < 0.01;
+                    assert!(full || grid.columns == 0, "{inner} {items} {grid:?}");
+                    assert!(grid.feature <= inner);
+                    assert!(grid.feature >= 370., "{inner} {items} {grid:?}");
+                    assert!(grid.columns == 0 || items > 1 + (grid.columns - 1) * grid.rows);
+                }
+            }
+        }
+        // The default window keeps its layout.
+        let grid = Grid::new(988., 820., 20);
+        assert_eq!((grid.columns, grid.rows, grid.height), (1, 3, 264.));
+        assert_eq!(grid.top(), 4);
     }
 }

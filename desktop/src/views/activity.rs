@@ -368,7 +368,7 @@ impl Ember {
             .child(txt(lang.date(event.at, true), 12., DIM))
     }
 
-    pub fn activity(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn activity(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.lang;
         let mut cards = Vec::new();
         let job = self.snap.job_running().cloned();
@@ -442,11 +442,8 @@ impl Ember {
             .into_any_element()
         };
         let heading = |text: String| strong(text, 14., SUB);
-        div()
-            .w_full()
+        page(1640.)
             .p(px(36.))
-            .flex()
-            .flex_col()
             .gap(px(26.))
             .child(
                 div()
@@ -458,22 +455,26 @@ impl Ember {
                     .child(disp(lang.t("nav.activity"), 34., FontWeight::BOLD))
                     .child(check),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(11.))
-                    .child(heading(lang.t("activity.now")))
-                    .children(cards),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(11.))
-                    .child(heading(lang.t("activity.history")))
-                    .child(history),
-            )
+            .child(columns(
+                width,
+                26.,
+                div().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(11.))
+                        .child(heading(lang.t("activity.now")))
+                        .children(cards),
+                ),
+                div().child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(11.))
+                        .child(heading(lang.t("activity.history")))
+                        .child(history),
+                ),
+            ))
             .child(txt(lang.t("updates.description"), 12., DIM))
             .into_any_element()
     }

@@ -120,6 +120,9 @@ pub struct Select {
     pub width: f32,
 }
 
+/// Widest useful game page; beyond it the margins grow.
+const GAME_WIDTH: f32 = 2080.;
+
 impl Ember {
     pub fn select(
         &self,
@@ -255,11 +258,7 @@ impl Ember {
             .bitmaps
             .get(source, size, anchor, cx, |this| &mut this.bitmaps)
         {
-            Some(image) => img(image)
-                .size_full()
-                .rounded(px(radius))
-                .object_fit(ObjectFit::Fill)
-                .into_any_element(),
+            Some(image) => fill_box(image, |i| i.rounded(px(radius))).into_any_element(),
             None => gradient(radius).into_any_element(),
         }
     }
@@ -1035,7 +1034,8 @@ impl Render for Ember {
             ];
             self.inputs.sync(values, window, cx);
         }
-        let width = f32::from(window.viewport_size().width) - 244.;
+        let viewport = window.viewport_size();
+        let (width, height) = (f32::from(viewport.width) - 244., f32::from(viewport.height));
         if !matches!(self.overlay, Some(Overlay::Reader(..))) {
             self.close_article();
         }
@@ -1045,10 +1045,10 @@ impl Render for Ember {
             self.engine_down(cx).into_any_element()
         } else {
             match self.page.clone() {
-                Page::Library => self.library(width, window, cx),
-                Page::Game(id) => self.game(&id, width, cx),
-                Page::Activity => self.activity(cx),
-                Page::Settings => self.settings(cx),
+                Page::Library => self.library(width, height, cx),
+                Page::Game(id) => self.game(&id, (width.min(GAME_WIDTH), height), cx),
+                Page::Activity => self.activity(width, cx),
+                Page::Settings => self.settings(width, cx),
             }
         };
         let banners = if down { Vec::new() } else { self.banners(cx) };

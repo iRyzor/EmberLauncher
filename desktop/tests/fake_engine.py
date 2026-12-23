@@ -319,6 +319,8 @@ def feed(game_id):
             (12, "events", "Weekend event with double rewards", 2),
             (13, "announcements", "Restricted accounts report", 4),
         ]
+    if SCENARIO == "many_news":
+        rows = [(i + 100 * n, c, t, d + 30 * n) for n in range(5) for i, c, t, d in rows]
     return [item(game_id, i, c, t, d) for i, c, t, d in rows]
 
 

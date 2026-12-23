@@ -455,7 +455,7 @@ impl Ember {
         section(lang.t("settings.gameInstallation"), rows)
     }
 
-    pub fn settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn settings(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let lang = self.lang;
         let general = self.general_section(cx);
         let account_rows = self.account_rows(cx);
@@ -496,18 +496,18 @@ impl Ember {
                     ),
             )
             .child(txt(lang.t("about.standaloneDisclaimer"), 13., DIM));
-        div()
-            .w_full()
-            .max_w(px(900.))
+        let account = section(lang.t("settings.account"), account_rows);
+        let wide = width >= TWO_COLUMNS;
+        page(if wide { 1640. } else { 972. })
             .p(px(36.))
-            .flex()
-            .flex_col()
             .gap(px(24.))
             .child(disp(lang.t("nav.settings"), 34., FontWeight::BOLD))
-            .child(general)
-            .child(section(lang.t("settings.account"), account_rows))
-            .child(installations)
-            .child(runtime)
+            .child(columns(
+                width,
+                24.,
+                div().child(general).child(account),
+                div().child(installations).child(runtime),
+            ))
             .child(about)
             .into_any_element()
     }

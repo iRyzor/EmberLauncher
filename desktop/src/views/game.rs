@@ -304,14 +304,22 @@ impl Ember {
             .child(stat("zap", lang.t("play.runsWith"), self.runner_name(game)))
     }
 
-    pub fn game(&mut self, id: &str, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub fn game(
+        &mut self,
+        id: &str,
+        (width, height): (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(info) = catalog::get(id) else {
             return div().into_any_element();
         };
         let lang = self.lang;
         let state = self.snap.games.get(id).cloned();
         let art_width = width - 48.;
-        let art = self.art(id, (art_width, 352.), 0, 15., cx);
+        // Leaves room for the statistics and the first news below.
+        let hero_height = (art_width * 0.28).min(height - 632.).clamp(352., 560.);
+        let title = if hero_height >= 420. { 66. } else { 54. };
+        let art = self.art(id, (art_width, hero_height), 0, 15., cx);
         let wordmark = self.wordmark(id, art_width * 0.5, 116.);
         let (line_icon, line) = self.status_line(id, state.as_ref());
         let primary = self.primary_button(id, true, cx);
@@ -338,7 +346,7 @@ impl Ember {
         let hero = div()
             .relative()
             .w_full()
-            .h(px(352.))
+            .h(px(hero_height))
             .flex_none()
             .rounded(px(16.))
             .overflow_hidden()
@@ -399,7 +407,7 @@ impl Ember {
                     .children(
                         info.hero
                             .iter()
-                            .map(|l| disp(l.clone(), 54., FontWeight::EXTRA_BOLD)),
+                            .map(|l| disp(l.clone(), title, FontWeight::EXTRA_BOLD)),
                     )
                     .child(
                         div()
@@ -461,12 +469,9 @@ impl Ember {
                     ),
             );
         let stats = state.as_ref().map(|g| self.stats(g));
-        let news = self.news_section(id, width, cx);
-        div()
-            .w_full()
+        let news = self.news_section(id, (width, height), cx);
+        page(width)
             .p(px(24.))
-            .flex()
-            .flex_col()
             .gap(px(18.))
             .child(hero)
             .when(untested, |s| {
@@ -576,25 +581,22 @@ impl Ember {
             .into_any_element()
     }
 
-    pub fn library(&mut self, width: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn library(&mut self, width: f32, viewport: f32, cx: &mut Context<Self>) -> AnyElement {
         let count = catalog::games().len();
         let available = width - 72.;
         let columns = (((available + 20.) / 340.) as usize).clamp(1, count.max(1));
-        let card_width = ((available - 20. * (columns as f32 - 1.)) / columns as f32).min(640.);
-        let viewport = f32::from(window.viewport_size().height);
+        let card_width = ((available - 20. * (columns as f32 - 1.)) / columns as f32).min(820.);
         let height = if count <= columns {
-            (viewport - 170.).clamp(420., 660.)
+            (viewport - 170.).clamp(420., 760.)
         } else {
             420.
         };
         let cards: Vec<_> = (0..count)
             .map(|i| self.card(i, (card_width, height), cx))
             .collect();
-        div()
-            .w_full()
+        let used = card_width * columns as f32 + 20. * (columns as f32 - 1.);
+        page(used + 72.)
             .p(px(36.))
-            .flex()
-            .flex_col()
             .gap(px(26.))
             .child(disp(self.lang.t("nav.library"), 34., FontWeight::BOLD))
             .child(div().flex().flex_wrap().gap(px(20.)).children(cards))

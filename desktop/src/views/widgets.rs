@@ -210,6 +210,33 @@ pub fn badge(label: impl Into<SharedString>) -> Div {
         .child(label.into())
 }
 
+/// Content width from which settings and activity use two columns.
+pub const TWO_COLUMNS: f32 = 1360.;
+
+/// A page body that fills the window up to `max`, then stays centred.
+pub fn page(max: f32) -> Div {
+    div().w_full().max_w(px(max)).mx_auto().flex().flex_col()
+}
+
+/// Two groups side by side when there is room, stacked otherwise.
+pub fn columns(width: f32, gap: f32, left: Div, right: Div) -> Div {
+    let wide = width >= TWO_COLUMNS;
+    let column = |d: Div| {
+        d.flex()
+            .flex_col()
+            .gap(px(gap))
+            .min_w_0()
+            .when(wide, |s| s.flex_1())
+    };
+    div()
+        .flex()
+        .when(!wide, |s| s.flex_col())
+        .when(wide, |s| s.items_start())
+        .gap(px(if wide { 32. } else { gap }))
+        .child(column(left))
+        .child(column(right))
+}
+
 pub fn panel() -> Div {
     div()
         .rounded(px(14.))
@@ -269,6 +296,18 @@ pub fn labelled(label: impl Into<SharedString>, child: impl IntoElement) -> Div 
         .gap(px(6.))
         .child(txt(label, 13., SUB))
         .child(child)
+}
+
+/// A bitmap filling its box exactly. Laid out in flow, its own proportions could
+/// make it taller than the box, which would then cut off its round corners.
+pub fn fill_box(image: std::sync::Arc<RenderImage>, round: impl FnOnce(Img) -> Img) -> Div {
+    let image = img(image)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .object_fit(ObjectFit::Fill);
+    div().relative().size_full().child(round(image))
 }
 
 /// A square of the game's art, or its gradient when it has none.
