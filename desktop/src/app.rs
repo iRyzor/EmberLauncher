@@ -22,7 +22,10 @@ use std::{
     time::Duration,
 };
 
-actions!(ember, [OpenPalette, Dismiss, Quit]);
+actions!(
+    ember,
+    [OpenPalette, Dismiss, Quit, LeaveNext, LeavePrevious]
+);
 
 /// Shared with `main`, which shuts the engine down after the window is gone.
 pub type EngineSlot = Arc<Mutex<Option<Engine>>>;
@@ -61,6 +64,15 @@ pub struct Toast {
     /// Offer to play this game; such a toast stays until closed.
     pub play: Option<String>,
     age: u32,
+}
+
+/// The open drop-down list.
+pub struct Dropdown {
+    pub id: String,
+    /// The choice the arrow keys or the pointer are on.
+    pub at: usize,
+    /// What had the focus before, to return to.
+    pub button: Option<FocusHandle>,
 }
 
 pub struct Ember {
@@ -105,7 +117,10 @@ pub struct Ember {
     pub selected: usize,
     pub category: String,
     pub shown: usize,
-    pub dropdown: Option<String>,
+    pub dropdown: Option<Dropdown>,
+    pub dropdown_focus: FocusHandle,
+    pub dropdown_scroll: ScrollHandle,
+    pub viewport: Size<Pixels>,
     pub uninstall_confirm: bool,
     pub env_editing: bool,
     pub changes_open: bool,
@@ -124,6 +139,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k", OpenPalette, None),
         KeyBinding::new("cmd-k", OpenPalette, None),
         KeyBinding::new("escape", Dismiss, None),
+        KeyBinding::new("tab", LeaveNext, Some("Choices")),
+        KeyBinding::new("shift-tab", LeavePrevious, Some("Choices")),
     ]);
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
@@ -233,6 +250,9 @@ impl Ember {
             shown: 4,
             qr: None,
             dropdown: None,
+            dropdown_focus: cx.focus_handle(),
+            dropdown_scroll: ScrollHandle::new(),
+            viewport: window.viewport_size(),
             uninstall_confirm: false,
             env_editing: false,
             changes_open: false,
@@ -857,10 +877,26 @@ impl Ember {
         cx.notify();
     }
 
+    /// Closes the open list and gives the focus back to its button.
+    pub fn close_dropdown(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(dropdown) = self.dropdown.take() else {
+            return false;
+        };
+        match dropdown.button {
+            Some(button) => button.focus(window, cx),
+            None => self.restore_focus(window, cx),
+        }
+        cx.notify();
+        true
+    }
+
     /// Escape: close whatever is on top.
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // One layer at a time: confirmation, then dropdown, then overlay.
-        if self.ask.take().is_none() && self.dropdown.take().is_none() {
+        if self.ask.take().is_none() {
+            if self.close_dropdown(window, cx) {
+                return;
+            }
             if self.overlay == Some(Overlay::Login) {
                 self.pending = None;
                 self.login_queued = false;

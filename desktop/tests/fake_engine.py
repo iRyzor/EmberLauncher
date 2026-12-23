@@ -208,7 +208,7 @@ def signed_out():
 games = state["games"]
 if SCENARIO in ("signedout", "qr_pending", "qr_expired", "qr_connect"):
     signed_out()
-elif SCENARIO in ("notinstalled", "setup"):
+elif SCENARIO in ("notinstalled", "setup", "setup_runners"):
     games[CZN] = missing()
     state.update(runtime_prefix=None, activity=[])
     signed_out()
@@ -286,6 +286,10 @@ elif SCENARIO == "pending":
         },
     )
     games[CZN].update(recovery_needed=True, sdk={"version": "2.0", "tested": False})
+
+
+if SCENARIO in ("many_runners", "setup_runners"):
+    RUNNERS += [{"name": f"GE-Proton{n}-1", "path": f"/opt/runners/GE-Proton{n}-1/proton", "kind": "proton"} for n in range(10, 22)]
 
 
 def item(game_id, ident, category, title, days):

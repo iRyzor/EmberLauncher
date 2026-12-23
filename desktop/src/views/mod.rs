@@ -13,7 +13,9 @@ pub use install::Wizard;
 pub use news::NewsStore;
 
 use crate::{
-    app::{Dismiss, Ember, Failure, OpenPalette, Overlay, Page},
+    app::{
+        Dismiss, Dropdown, Ember, Failure, LeaveNext, LeavePrevious, OpenPalette, Overlay, Page,
+    },
     assets::Source,
     i18n::Lang,
     model::{catalog, offers_plain},
@@ -111,7 +113,7 @@ impl Inputs {
     }
 }
 
-/// An inline drop-down: the choices open under the current one.
+/// A drop-down whose list floats over the page.
 pub struct Select {
     pub id: String,
     pub label: String,
@@ -130,77 +132,187 @@ impl Ember {
         choose: impl Fn(&mut Ember, String, &mut Window, &mut Context<Ember>) + Clone + 'static,
         cx: &mut Context<Self>,
     ) -> Div {
-        let open = self.dropdown.as_deref() == Some(select.id.as_str());
-        let current = select
+        const HEIGHT: f32 = 40.;
+        let at = self
+            .dropdown
+            .as_ref()
+            .filter(|d| d.id == select.id)
+            .map(|d| d.at);
+        let now = select
             .choices
             .iter()
-            .find(|(v, _)| *v == select.selected)
-            .map(|(_, l)| l.clone())
-            .unwrap_or_else(|| self.lang.t("common.select"));
+            .position(|(v, _)| *v == select.selected);
+        let current = now.map_or_else(
+            || self.lang.t("common.select"),
+            |i| select.choices[i].1.clone(),
+        );
         let id = select.id.clone();
+        let button = press(
+            SharedString::from(select.id.clone()),
+            format!("{}: {current}", select.label),
+        )
+        .aria_expanded(at.is_some())
+        .size_full()
+        .px(px(13.))
+        .rounded(px(9.))
+        .bg(rgb(BG))
+        .border_1()
+        .border_color(rgb(if at.is_some() { 0x7f9150 } else { 0x383b43 }))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(txt(current, 13., TXT).min_w_0().truncate())
+        .child(ic("chevron-down", 16., SUB))
+        .on_click(on(cx, move |this, window, cx| {
+            let at = now.unwrap_or(0);
+            this.dropdown = Some(Dropdown {
+                id: id.clone(),
+                at,
+                button: window.focused(cx),
+            });
+            this.dropdown_scroll.scroll_to_item(at);
+            this.dropdown_focus.focus(window, cx);
+            cx.notify();
+        }));
         div()
+            .relative()
             .w(px(select.width))
+            .h(px(HEIGHT))
             .flex_none()
+            .child(button)
+            .children(at.map(|at| self.select_list(select, HEIGHT, at, choose, cx)))
+    }
+
+    /// The open list: over everything, under its button or above it when there
+    /// is no room below. What is behind gets no clicks or scrolling meanwhile.
+    fn select_list(
+        &self,
+        select: Select,
+        height: f32,
+        at: usize,
+        choose: impl Fn(&mut Ember, String, &mut Window, &mut Context<Ember>) + Clone + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pick =
+            move |this: &mut Ember, value: String, window: &mut Window, cx: &mut Context<Ember>| {
+                this.close_dropdown(window, cx);
+                choose(this, value, window, cx);
+            };
+        let values: Vec<String> = select.choices.iter().map(|(v, _)| v.clone()).collect();
+        let rows: Vec<_> = select
+            .choices
+            .into_iter()
+            .enumerate()
+            .map(|(i, (value, label))| {
+                let pick = pick.clone();
+                let selected = value == select.selected;
+                div()
+                    .id(("choice", i))
+                    .role(Role::ListBoxOption)
+                    .aria_label(label.clone())
+                    .aria_selected(selected)
+                    .cursor_pointer()
+                    .px(px(9.))
+                    .py(px(7.))
+                    .rounded(px(7.))
+                    .flex_none()
+                    .when(selected, |s| s.bg(rgb(OLIVE)))
+                    .when(i == at, |s| {
+                        s.bg(rgb(if selected { 0x323a2a } else { 0x232529 }))
+                    })
+                    .child(txt(label, 13., if selected { LIME } else { TXT }))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if let Some(open) = this.dropdown.as_mut().filter(|d| d.at != i) {
+                            open.at = i;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(on(cx, move |this, window, cx| {
+                        pick(this, value.clone(), window, cx)
+                    }))
+            })
+            .collect();
+        let list = div()
+            .id("choices")
+            .role(Role::ListBox)
+            .aria_label(select.label)
+            .track_focus(&self.dropdown_focus)
+            .key_context("Choices")
+            // Tab goes on from the button, not from the list.
+            .on_action(cx.listener(|this, _: &LeaveNext, window, cx| {
+                this.close_dropdown(window, cx);
+                window.focus_next(cx);
+            }))
+            .on_action(cx.listener(|this, _: &LeavePrevious, window, cx| {
+                this.close_dropdown(window, cx);
+                window.focus_prev(cx);
+            }))
+            .occlude()
+            .w(px(select.width))
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .track_scroll(&self.dropdown_scroll)
+            .rounded(px(9.))
+            .bg(rgb(BG))
+            .border_1()
+            .border_color(rgb(0x383b43))
+            .shadow_lg()
+            .p(px(4.))
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .children(rows)
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let last = values.len().saturating_sub(1);
+                let to = match event.keystroke.key.as_str() {
+                    "down" => (at + 1).min(last),
+                    "up" => at.saturating_sub(1),
+                    "home" => 0,
+                    "end" => last,
+                    "enter" | "space" => {
+                        cx.stop_propagation();
+                        if let Some(value) = values.get(at) {
+                            pick(this, value.clone(), window, cx);
+                        }
+                        return;
+                    }
+                    _ => return,
+                };
+                cx.stop_propagation();
+                if let Some(open) = &mut this.dropdown {
+                    open.at = to;
+                }
+                this.dropdown_scroll.scroll_to_item(to);
+                cx.notify();
+            }));
+        let behind = div()
+            .id("choices-behind")
+            .occlude()
+            .w(self.viewport.width)
+            .h(self.viewport.height)
+            .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                // Only this list closes, not the panel it is in.
+                window.prevent_default();
+                cx.stop_propagation();
+                this.close_dropdown(window, cx);
+            }));
+        let button = Bounds::new(Point::default(), size(px(select.width), px(height)));
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .child(deferred(anchored().position(Point::default()).child(behind)).with_priority(1))
             .child(
-                press(
-                    SharedString::from(select.id.clone()),
-                    format!("{}: {current}", select.label),
+                deferred(
+                    anchored()
+                        .position_mode(AnchoredPositionMode::Local)
+                        .attach(button, Anchor::BottomLeft)
+                        .offset(point(px(0.), px(4.)))
+                        .snap_to_window_with_margin(px(8.))
+                        .child(list),
                 )
-                .h(px(40.))
-                .px(px(13.))
-                .rounded(px(9.))
-                .bg(rgb(BG))
-                .border_1()
-                .border_color(rgb(0x383b43))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(txt(current, 13., TXT).min_w_0().truncate())
-                .child(ic("chevron-down", 16., SUB))
-                .on_click(on(cx, move |this, _, cx| {
-                    this.dropdown =
-                        (this.dropdown.as_deref() != Some(id.as_str())).then(|| id.clone());
-                    cx.notify();
-                })),
+                .with_priority(2),
             )
-            .when(open, |s| {
-                s.child(
-                    div()
-                        .id(SharedString::from(format!("{}-list", select.id)))
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .rounded(px(9.))
-                        .bg(rgb(BG))
-                        .border_1()
-                        .border_color(rgb(0x383b43))
-                        .p(px(4.))
-                        .flex()
-                        .flex_col()
-                        .children(select.choices.into_iter().enumerate().map(
-                            |(i, (value, label))| {
-                                let choose = choose.clone();
-                                let on_now = value == select.selected;
-                                press(("choice", i), label.clone())
-                                    .px(px(9.))
-                                    .py(px(7.))
-                                    .rounded(px(7.))
-                                    .flex_none()
-                                    .when(on_now, |s| s.bg(rgb(OLIVE)))
-                                    .hover(|s| s.bg(rgb(0x232529)))
-                                    .child(txt(label, 13., if on_now { LIME } else { TXT }))
-                                    .on_click(on(cx, move |this, window, cx| {
-                                        this.dropdown = None;
-                                        choose(this, value.clone(), window, cx);
-                                        cx.notify();
-                                    }))
-                            },
-                        )),
-                )
-            })
     }
 
     pub fn switch(
@@ -1035,6 +1147,11 @@ impl Render for Ember {
             self.inputs.sync(values, window, cx);
         }
         let viewport = window.viewport_size();
+        self.viewport = viewport;
+        // A list that lost the focus, to a dialog for instance, is over.
+        if !self.dropdown_focus.is_focused(window) {
+            self.dropdown = None;
+        }
         let (width, height) = (f32::from(viewport.width) - 244., f32::from(viewport.height));
         if !matches!(self.overlay, Some(Overlay::Reader(..))) {
             self.close_article();
